@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <meta name="theme-color" content="#f0f2f5" />
   <title>sub2socks5</title>
+  <script>(function(){try{var m=localStorage.getItem('sub2socks5:theme')||'auto',e=(m==='light'||m==='dark')?m:(window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');document.documentElement.setAttribute('data-theme',m);document.documentElement.setAttribute('data-theme-resolved',e);}catch(_){}})();</script>
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
@@ -16,86 +17,69 @@
     </header>
 
     <section>
-      <div id="status-bar" class="status-bar is-idle">准备就绪</div>
-      <div class="actions actions-top">
-        <button id="kernel-architecture-detect">检测当前架构</button>
-        <button id="kernel-check">检查内核版本</button>
-        <button id="kernel-check-updates">检查版本更新</button>
-      </div>
-      <div class="kernel-control-row">
-        <div class="kernel-pickers">
-          <select id="kernel-arch-select">
-            <option value="windows-amd64">windows-amd64</option>
-            <option value="windows-arm64">windows-arm64</option>
-            <option value="linux-amd64">linux-amd64</option>
-            <option value="linux-arm64">linux-arm64</option>
-            <option value="darwin-amd64">darwin-amd64</option>
-            <option value="darwin-arm64">darwin-arm64</option>
-          </select>
-          <select id="kernel-version-select"></select>
-        </div>
-        <div class="actions actions-inline">
-          <button id="kernel-select-version">设为计划版本</button>
-          <button id="kernel-download">拉取 sing-box 内核</button>
-        </div>
-      </div>
       <div class="actions actions-runtime">
-        <button id="start">启动 sing-box</button>
-        <button id="stop">停止 sing-box</button>
+        <button id="kernel-check-updates" type="button">检查程序更新</button>
+        <button id="start" type="button">启动 sing-box</button>
+        <button id="stop" type="button">停止 sing-box</button>
       </div>
     </section>
 
     <section>
       <div class="tab-bar">
         <button class="tab-button is-active" data-tab="overview" type="button">概览</button>
+        <button class="tab-button" data-tab="config" type="button">基础配置</button>
         <button class="tab-button" data-tab="logs" type="button">实时日志</button>
       </div>
 
       <div id="tab-overview" class="tab-panel is-active">
-        <div class="info-grid">
-          <section class="embedded-section">
-            <div class="section-heading">
-              <h2>架构信息</h2>
-              <div class="view-switch">
-                <button id="switch-architecture-form" class="switch-button is-active" type="button">表单模式</button>
-                <button id="switch-architecture-json" class="switch-button" type="button">JSON 模式</button>
-              </div>
-            </div>
-            <div id="architecture-form-view" class="info-view">
-              <div id="architecture-form" class="kv-grid"></div>
-            </div>
-            <div id="architecture-json-view" class="info-view is-hidden">
-              <pre id="architecture"></pre>
-            </div>
-          </section>
-
+        <div class="info-grid info-grid-single">
           <section class="embedded-section">
             <div class="section-heading">
               <h2>内核状态 <span id="kernel-status-badge" class="editor-status">未下载</span></h2>
-              <div class="view-switch">
-                <button id="switch-kernel-form" class="switch-button is-active" type="button">表单模式</button>
-                <button id="switch-kernel-json" class="switch-button" type="button">JSON 模式</button>
+              <div class="section-heading-actions">
+                <button id="kernel-action-btn" type="button">下载内核</button>
               </div>
             </div>
             <div id="kernel-form-view" class="info-view">
               <div id="kernel-form" class="kv-grid"></div>
             </div>
-            <div id="kernel-json-view" class="info-view is-hidden">
-              <pre id="kernel"></pre>
-            </div>
           </section>
         </div>
 
+        <section class="embedded-section" style="margin-top:24px">
+          <div class="section-heading">
+            <h2>SOCKS5 / HTTP 服务 <span id="socks-count" class="editor-status" style="font-size:13px;font-weight:400">0 个服务</span></h2>
+            <div class="section-heading-actions">
+              <button id="export-socks" type="button">导出代理服务信息</button>
+              <button id="copy-socks" type="button">复制代理服务信息</button>
+              <button id="auto-configure-socks" type="button">一键配置 SOCKS5 服务</button>
+              <button id="edit-socks-service" type="button">编辑代理服务</button>
+            </div>
+          </div>
+        </section>
+
+        <div class="info-grid info-grid-single" style="margin-top:24px">
+          <section class="embedded-section">
+            <div class="section-heading">
+              <h2>节点 <span id="all-nodes-count" class="editor-status" style="font-size:13px;font-weight:400">0 个节点</span></h2>
+              <div class="section-heading-actions">
+                <button id="manage-nodes" type="button">节点管理</button>
+              </div>
+            </div>
+            <div id="subscription-form-view" class="info-view">
+              <div id="subscription-form" class="kv-grid"></div>
+            </div>
+          </section>
+        </div>
+      </div>
+
+      <div id="tab-config" class="tab-panel is-hidden">
         <section class="embedded-section">
           <div class="section-heading">
             <h2>基础配置</h2>
             <div class="section-heading-actions">
               <button id="save-config" type="button">保存配置</button>
               <div id="editor-status" class="editor-status is-saved">配置已保存</div>
-              <div class="view-switch">
-                <button id="switch-form" class="switch-button is-active" type="button">表单模式</button>
-                <button id="switch-json" class="switch-button" type="button">JSON 模式</button>
-              </div>
             </div>
           </div>
 
@@ -128,10 +112,10 @@
               <label class="form-row-2">
                 <span>DNS 策略</span>
                 <select id="field-dns-strategy">
-                  <option value="prefer_ipv4">prefer_ipv4</option>
-                  <option value="prefer_ipv6">prefer_ipv6</option>
-                  <option value="ipv4_only">ipv4_only</option>
-                  <option value="ipv6_only">ipv6_only</option>
+                  <option value="prefer_ipv4">IPv4 优先</option>
+                  <option value="prefer_ipv6">IPv6 优先</option>
+                  <option value="ipv4_only">仅 IPv4</option>
+                  <option value="ipv6_only">仅 IPv6</option>
                 </select>
               </label>
               <label class="form-row-2">
@@ -187,66 +171,76 @@
               </div>
             </div>
             <div id="subscription-urls" class="timeline"></div>
-            <div class="section-heading socks-services-heading">
-              <h3>SOCKS5 / HTTP 服务 <span id="socks-count" class="editor-status" style="font-size:13px;font-weight:400">0 个服务</span></h3>
-              <div class="section-heading-actions">
-                <button id="export-socks" type="button">导出代理服务信息</button>
-                <button id="copy-socks" type="button">复制代理服务信息</button>
-                <button id="auto-configure-socks" type="button">一键配置 SOCKS5 服务</button>
-                <button id="edit-socks-service" type="button">编辑代理服务</button>
-              </div>
-            </div>
-            <p class="form-note">表单模式当前覆盖高频字段；复杂规则、DNS 服务器和多端口高级配置请切换到 JSON 模式。</p>
-          </div>
-
-          <div id="json-view" class="config-view is-hidden">
-            <textarea id="config-editor" spellcheck="false"></textarea>
           </div>
         </section>
-
-        <div class="info-grid" style="margin-top:24px">
-          <section class="embedded-section">
-            <div class="section-heading">
-              <h2>订阅节点</h2>
-              <div class="view-switch">
-                <button id="switch-subscription-form" class="switch-button is-active" type="button">表单模式</button>
-                <button id="switch-subscription-json" class="switch-button" type="button">JSON 模式</button>
-              </div>
-            </div>
-            <div id="subscription-form-view" class="info-view">
-              <div class="section-heading-actions">
-                <button id="manage-nodes" type="button">节点管理</button>
-              </div>
-              <div id="subscription-form" class="kv-grid"></div>
-            </div>
-            <div id="subscription-json-view" class="info-view is-hidden">
-              <pre id="nodes"></pre>
-            </div>
-          </section>
-
-        </div>
-
       </div>
 
       <div id="tab-logs" class="tab-panel is-hidden">
         <section class="embedded-section">
           <div class="section-heading">
-            <h2>实时日志</h2>
-            <div class="view-switch">
-              <button id="switch-logs-form" class="switch-button is-active" type="button">表单模式</button>
-              <button id="switch-logs-json" class="switch-button" type="button">JSON 模式</button>
-            </div>
+            <h2>实时日志 <span id="logs-filter-count" class="editor-status" style="font-size:13px;font-weight:400">0 条</span></h2>
+          </div>
+          <div class="logs-toolbar">
+            <input id="logs-filter-keyword" type="text" placeholder="按关键词过滤日志..." autocomplete="off" spellcheck="false" />
+            <select id="logs-filter-source">
+              <option value="all">全部来源</option>
+              <option value="sing-box">sing-box</option>
+              <option value="app">程序</option>
+            </select>
+            <select id="logs-filter-level">
+              <option value="all">全部级别</option>
+              <option value="INFO">INFO</option>
+              <option value="WARN">WARN</option>
+              <option value="ERROR">ERROR</option>
+              <option value="DEBUG">DEBUG</option>
+            </select>
+            <button id="logs-filter-clear" type="button" class="copy-service-button">清空筛选</button>
           </div>
           <div id="logs-form-view" class="info-view">
-            <div id="logs-form" class="timeline"></div>
-          </div>
-          <div id="logs-json-view" class="info-view is-hidden">
-            <pre id="logs"></pre>
+            <div id="logs-form" class="logs-list"></div>
           </div>
         </section>
       </div>
     </section>
   </main>
+
+  <div id="kernel-update-overlay" class="overlay is-hidden" aria-hidden="true">
+    <div class="overlay-card" style="max-width: 580px;">
+      <div class="section-heading" style="margin-bottom: 14px;">
+        <h3 id="kernel-update-title" style="margin:0;">sing-box 内核管理</h3>
+        <span id="kernel-update-badge" class="editor-status">就绪</span>
+      </div>
+      <div class="kv-grid" style="grid-template-columns: 110px 1fr; gap: 8px 12px; margin-bottom: 14px;">
+        <span style="color: var(--text-muted);">当前版本：</span>
+        <span id="kernel-update-current" style="font-weight: 600;">未安装</span>
+        <span style="color: var(--text-muted);">最新正式版：</span>
+        <span id="kernel-update-latest-stable" style="font-weight: 600;">-</span>
+        <span style="color: var(--text-muted);">最新 Alpha：</span>
+        <span id="kernel-update-latest-alpha" style="font-weight: 600;">-</span>
+      </div>
+      <div class="tab-bar" style="margin-bottom: 12px;">
+        <button id="kernel-channel-stable" type="button" class="tab-button is-active">正式版</button>
+        <button id="kernel-channel-alpha" type="button" class="tab-button">Alpha 版</button>
+      </div>
+      <label class="kernel-version-picker" style="display:flex;flex-direction:column;gap:6px;">
+        <span style="font-size:13px;color:var(--text-muted);">选择版本（含过往版本）</span>
+        <select id="kernel-update-version-select"></select>
+      </label>
+      <div id="kernel-update-progress-wrap" class="kernel-progress-wrap is-hidden">
+        <div class="kernel-progress-track">
+          <div id="kernel-update-progress-bar" class="kernel-progress-fill" style="width:0%"></div>
+        </div>
+        <div id="kernel-update-progress-text" class="kernel-progress-text">0%</div>
+      </div>
+      <div id="kernel-update-status" class="overlay-detail" style="margin-top: 10px;"></div>
+      <div id="kernel-update-error" class="editor-status is-dirty is-hidden" style="margin-top: 10px;"></div>
+      <div class="overlay-actions" style="margin-top: 16px; gap: 10px;">
+        <button id="kernel-update-apply-btn" type="button">下载并安装所选版本</button>
+        <button id="kernel-update-refresh-btn" type="button" class="copy-service-button">刷新版本列表</button>
+        <button id="kernel-update-close-btn" type="button" class="danger-icon-button">关闭</button>
+      </div>
+    </div>
+  </div>
 
   <div id="socks-config-overlay" class="overlay is-hidden" aria-hidden="true">
     <div class="overlay-card">
@@ -395,6 +389,7 @@
     </div>
   </div>
 
+  <script type="module" src="/theme.js"></script>
   <script type="module" src="/app.js"></script>
 </body>
 </html>

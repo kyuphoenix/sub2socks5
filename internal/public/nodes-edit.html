@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <meta name="theme-color" content="#f0f2f5" />
   <title>节点编辑 - sub2socks5</title>
+  <script>(function(){try{var m=localStorage.getItem('sub2socks5:theme')||'auto',e=(m==='light'||m==='dark')?m:(window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');document.documentElement.setAttribute('data-theme',m);document.documentElement.setAttribute('data-theme-resolved',e);}catch(_){}})();</script>
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
@@ -59,7 +60,7 @@
         </div>
 
         <div id="node-import-raw-panel" class="tab-panel is-hidden">
-          <textarea id="edit-manual-node-input" spellcheck="false" placeholder="支持 vless://、vmess://、trojan://、ss://、socks5:// 等单行节点，多行节点文本，或结构化 JSON。"></textarea>
+          <textarea id="edit-manual-node-input" spellcheck="false" placeholder="支持 vless://、vmess://、trojan://、ss://、socks5:// 等单行/多行节点，结构化 JSON，或 Mihomo/Clash YAML 节点。"></textarea>
           <div class="section-heading-actions" style="margin-top: 12px;">
             <button id="import-edit-manual-nodes" type="button">导入为手动节点</button>
           </div>
@@ -76,6 +77,7 @@
       </div>
     </section>
   </main>
+  <script type="module" src="/theme.js"></script>
   <script type="module" src="/nodes-edit.js"></script>
 </body>
 </html>

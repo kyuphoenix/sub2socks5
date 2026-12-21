@@ -1,3 +1,5 @@
+import { showUnsavedConfirmModal } from '/theme.js';
+
 const statusEl = document.getElementById('socks-status');
 const socksListEl = document.getElementById('socks-list');
 const addSocksButton = document.getElementById('add-socks');
@@ -252,7 +254,15 @@ async function assignMissingSuggestedPorts() {
   return changed;
 }
 
-document.getElementById('back-home').addEventListener('click', () => {
+function hasUnsavedPorts() {
+  return JSON.stringify(formPorts) !== JSON.stringify(savedPortsSnapshot);
+}
+
+document.getElementById('back-home').addEventListener('click', async () => {
+  if (hasUnsavedPorts()) {
+    const confirmed = await showUnsavedConfirmModal('当前代理服务配置尚未保存，确定放弃修改并返回吗？');
+    if (!confirmed) return;
+  }
   window.location.href = '/';
 });
 

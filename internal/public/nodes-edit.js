@@ -1,3 +1,5 @@
+import { showUnsavedConfirmModal } from '/theme.js';
+
 const statusEl = document.getElementById('edit-node-status');
 const inputEl = document.getElementById('edit-manual-node-input');
 const importResultEl = document.getElementById('edit-manual-import-result');
@@ -223,6 +225,19 @@ let state = {
   fallbackStates: {}
 };
 
+let savedSnapshot = '';
+
+function getEditSnapshot() {
+  return JSON.stringify({
+    manualNodes: state.manualNodes || [],
+    disabledSubscriptionTags: state.disabledSubscriptionTags || []
+  });
+}
+
+function hasUnsavedChanges() {
+  return Boolean(savedSnapshot) && getEditSnapshot() !== savedSnapshot;
+}
+
 async function load() {
   const response = await fetch('/api/nodes');
   const data = await response.json();
@@ -230,6 +245,7 @@ async function load() {
     throw new Error(data?.error?.message || '加载节点失败');
   }
   state = data;
+  savedSnapshot = getEditSnapshot();
   const appVersionEl = document.getElementById('app-version');
   if (appVersionEl && (data.displayVersion || data.appVersion)) {
     appVersionEl.textContent = data.displayVersion || ('v' + data.appVersion);
@@ -528,9 +544,28 @@ function buildFormNode() {
   }
 
   if (values.transportType && values.transportType !== 'tcp') {
+    if (type === 'vless' && node.flow) {
+      throw new Error('Flow (xtls-rprx-vision) 仅支持 TCP 传输，使用 WebSocket / gRPC / HTTP 时请将 Flow 设为“无”');
+    }
     const transport = { type: values.transportType };
     if (values.transportType === 'ws') {
-      transport.path = values.transportPath || '/';
+      let wsPath = String(values.transportPath || '/').trim() || '/';
+      if (!wsPath.startsWith('/')) {
+        wsPath = '/' + wsPath;
+      }
+      try {
+        const parsedPath = new URL(wsPath, 'http://placeholder.local');
+        const ed = parsedPath.searchParams.get('ed');
+        if (ed && Number.isInteger(Number(ed)) && Number(ed) > 0) {
+          transport.max_early_data = Number(ed);
+          transport.early_data_header_name = 'Sec-WebSocket-Protocol';
+          parsedPath.searchParams.delete('ed');
+          wsPath = parsedPath.pathname + parsedPath.search;
+        }
+      } catch {
+        // keep normalized path as-is
+      }
+      transport.path = wsPath || '/';
       if (values.transportHost) {
         transport.headers = { Host: values.transportHost };
       }
@@ -586,7 +621,11 @@ function escapeHtmlAttr(value) {
   return escapeHtml(value);
 }
 
-document.getElementById('back-nodes').addEventListener('click', () => {
+document.getElementById('back-nodes').addEventListener('click', async () => {
+  if (hasUnsavedChanges()) {
+    const confirmed = await showUnsavedConfirmModal('当前节点修改尚未保存，确定放弃修改并返回吗？');
+    if (!confirmed) return;
+  }
   window.location.href = '/nodes.html';
 });
 

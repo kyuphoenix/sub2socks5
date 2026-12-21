@@ -1,4 +1,4 @@
-const editor = document.getElementById('config-editor');
+const editor = document.getElementById('config-editor') || { value: '', addEventListener: () => {}, classList: { add: () => {}, remove: () => {}, toggle: () => {} } };
 const nodesEl = document.getElementById('nodes');
 
 const generatedEl = document.getElementById('generated');
@@ -30,6 +30,30 @@ const kernelVersionSelect = document.getElementById('kernel-version-select');
 const kernelSelectVersionButton = document.getElementById('kernel-select-version');
 const kernelArchSelect = document.getElementById('kernel-arch-select');
 const kernelCheckUpdatesButton = document.getElementById('kernel-check-updates');
+const kernelActionButton = document.getElementById('kernel-action-btn');
+const allNodesCountEl = document.getElementById('all-nodes-count');
+const logsFilterKeywordEl = document.getElementById('logs-filter-keyword');
+const logsFilterSourceEl = document.getElementById('logs-filter-source');
+const logsFilterLevelEl = document.getElementById('logs-filter-level');
+const logsFilterCountEl = document.getElementById('logs-filter-count');
+const logsFilterClearBtn = document.getElementById('logs-filter-clear');
+const kernelUpdateOverlay = document.getElementById('kernel-update-overlay');
+const kernelUpdateTitle = document.getElementById('kernel-update-title');
+const kernelUpdateBadge = document.getElementById('kernel-update-badge');
+const kernelUpdateCurrent = document.getElementById('kernel-update-current');
+const kernelUpdateLatestStable = document.getElementById('kernel-update-latest-stable');
+const kernelUpdateLatestAlpha = document.getElementById('kernel-update-latest-alpha');
+const kernelChannelStableBtn = document.getElementById('kernel-channel-stable');
+const kernelChannelAlphaBtn = document.getElementById('kernel-channel-alpha');
+const kernelUpdateVersionSelect = document.getElementById('kernel-update-version-select');
+const kernelUpdateStatus = document.getElementById('kernel-update-status');
+const kernelUpdateProgressWrap = document.getElementById('kernel-update-progress-wrap');
+const kernelUpdateProgressBar = document.getElementById('kernel-update-progress-bar');
+const kernelUpdateProgressText = document.getElementById('kernel-update-progress-text');
+const kernelUpdateError = document.getElementById('kernel-update-error');
+const kernelUpdateApplyBtn = document.getElementById('kernel-update-apply-btn');
+const kernelUpdateRefreshBtn = document.getElementById('kernel-update-refresh-btn');
+const kernelUpdateCloseBtn = document.getElementById('kernel-update-close-btn');
 const dnsRemoteUrlWrap = document.getElementById('field-dns-remote-url-wrap');
 const dnsBootstrapWrap = document.getElementById('field-dns-bootstrap-wrap');
 const socksConfigOverlay = document.getElementById('socks-config-overlay');
@@ -92,6 +116,7 @@ const appUpdateCloseBtn = document.getElementById('app-update-close-btn');
 
 const tabPanels = {
   overview: document.getElementById('tab-overview'),
+  config: document.getElementById('tab-config'),
   logs: document.getElementById('tab-logs')
 };
 
@@ -206,29 +231,20 @@ async function load() {
 }
 
 function renderOverview() {
-  nodesEl.textContent = JSON.stringify(latestData.subscription, null, 2);
-  kernelEl.textContent = JSON.stringify({
+  if (nodesEl) nodesEl.textContent = JSON.stringify(latestData.subscription, null, 2);
+  if (kernelEl) kernelEl.textContent = JSON.stringify({
     ...latestData.kernel,
     plannedKernel: latestData.plannedKernel,
     releaseListCount: latestData.releaseList.length
   }, null, 2);
-  architectureEl.textContent = JSON.stringify(latestData.architecture, null, 2);
+  if (architectureEl) architectureEl.textContent = JSON.stringify(latestData.architecture, null, 2);
   if (generatedEl) generatedEl.textContent = JSON.stringify(latestData.generated, null, 2);
-  logsEl.textContent = (latestData.logs?.logs || []).join('\n') || '暂无运行日志';
+  if (logsEl) logsEl.textContent = (latestData.logs?.logs || []).join('\n') || '暂无运行日志';
 
-  const arch = latestData.architecture || {};
-  renderKeyValue(forms.architecture, chineseLabels(flattenObject({
-    stored: Boolean(arch.detectedAt),
-    platform: arch.platform || '',
-    arch: arch.arch || '',
-    executableName: arch.executableName || '',
-    assetSuffix: arch.assetSuffix || '',
-    plannedVersion: latestData.plannedKernel?.version || ''
-  })));
+  const isRunning = Boolean(latestData.runtime?.running);
+  const isInstalled = Boolean(latestData.kernel?.installed);
   const kernelBadge = document.getElementById('kernel-status-badge');
   if (kernelBadge) {
-    const isRunning = latestData.runtime?.running;
-    const isInstalled = latestData.kernel?.installed;
     if (isRunning) {
       kernelBadge.textContent = '运行中';
       kernelBadge.className = 'editor-status is-saved';
@@ -240,16 +256,33 @@ function renderOverview() {
       kernelBadge.className = 'editor-status is-idle';
     }
   }
-  renderKeyValue(forms.kernel, chineseLabels({
-    installed: latestData.kernel?.installed,
-    binaryPath: latestData.kernel?.binaryPath,
-    installedVersion: latestData.kernel?.releaseInfo?.version || latestData.kernel?.releaseInfo?.tag_name || '',
-    plannedVersion: latestData.plannedKernel?.version || '',
-    plannedAsset: latestData.plannedKernel?.assetName || ''
-  }));
-  renderKeyValue(forms.subscription, chineseLabels(buildSubscriptionSummary(latestData.subscription)));
+  if (kernelActionButton) {
+    kernelActionButton.textContent = isInstalled ? '检查更新' : '下载内核';
+  }
+  const installedVersion = latestData.kernel?.releaseInfo?.version || latestData.kernel?.releaseInfo?.tag_name || (isInstalled ? '未知' : '未安装');
+  if (forms.kernel) {
+    renderKeyValue(forms.kernel, chineseLabels({
+      installed: isInstalled ? '是' : '否',
+      installedVersion,
+      binaryPath: latestData.kernel?.binaryPath || ''
+    }));
+  }
+  const subSummary = buildSubscriptionSummary(latestData.subscription, latestData.config);
+  if (allNodesCountEl) {
+    allNodesCountEl.textContent = `${subSummary.totalNodeCount} 个节点`;
+  }
+  if (forms.subscription) {
+    renderKeyValue(forms.subscription, chineseLabels({
+      updatedAt: subSummary.updatedAt,
+      totalNodeCount: subSummary.totalNodeCount,
+      subNodeCount: subSummary.subNodeCount,
+      manualNodeCount: subSummary.manualNodeCount,
+      warningCount: subSummary.warningCount,
+      warnings: subSummary.warnings
+    }));
+  }
   if (forms.generated) renderKeyValue(forms.generated, buildGeneratedSummary(latestData.generated));
-  renderLogTimeline(forms.logs, latestData.logs?.logs || []);
+  if (forms.logs) renderLogTimeline(forms.logs, latestData.logs?.logs || []);
   renderArchitectureSelector();
   renderKernelVersionOptions();
   renderRouteFinalOptions();
@@ -265,10 +298,13 @@ function renderArchitectureSelector() {
   if (detected && !kernelArchManuallySelected) {
     selectedKernelArch = detected;
   }
-  kernelArchSelect.value = selectedKernelArch || detected || 'windows-amd64';
+  if (kernelArchSelect) {
+    kernelArchSelect.value = selectedKernelArch || detected || 'windows-amd64';
+  }
 }
 
 function renderKernelVersionOptions() {
+  if (!kernelVersionSelect) return;
   const releases = latestData.releaseList || [];
   const selectedVersion = selectedKernelVersion || latestData.plannedKernel?.version || '';
   kernelVersionSelect.innerHTML = '';
@@ -279,7 +315,7 @@ function renderKernelVersionOptions() {
     option.textContent = '请先检测架构';
     kernelVersionSelect.appendChild(option);
     kernelVersionSelect.disabled = true;
-    kernelSelectVersionButton.disabled = true;
+    if (kernelSelectVersionButton) kernelSelectVersionButton.disabled = true;
     return;
   }
 
@@ -297,7 +333,7 @@ function renderKernelVersionOptions() {
   selectedKernelVersion = kernelVersionSelect.value;
 
   kernelVersionSelect.disabled = false;
-  kernelSelectVersionButton.disabled = false;
+  if (kernelSelectVersionButton) kernelSelectVersionButton.disabled = false;
 }
 
 function renderRouteFinalOptions() {
@@ -446,8 +482,16 @@ function extractErrorMessage(data, response) {
 }
 
 function setStatus(message, kind = 'idle') {
-  statusBar.textContent = message;
-  statusBar.className = `status-bar is-${kind}`;
+  if (statusBar) {
+    statusBar.textContent = message;
+    statusBar.className = `status-bar is-${kind}`;
+    return;
+  }
+  if (kind === 'success') {
+    showToast(message, true);
+  } else if (kind === 'error') {
+    showToast(message, false);
+  }
 }
 
 function syncStatusBarWithDownload(downloadState = {}) {
@@ -1321,10 +1365,10 @@ function switchView(view) {
     if (!parsed.ok) return setStatus(`切换失败：${parsed.error}`, 'error');
   }
   currentView = view;
-  formView.classList.toggle('is-hidden', view !== 'form');
-  jsonView.classList.toggle('is-hidden', view !== 'json');
-  switchFormButton.classList.toggle('is-active', view === 'form');
-  switchJsonButton.classList.toggle('is-active', view === 'json');
+  formView?.classList.toggle('is-hidden', view !== 'form');
+  jsonView?.classList.toggle('is-hidden', view !== 'json');
+  switchFormButton?.classList.toggle('is-active', view === 'form');
+  switchJsonButton?.classList.toggle('is-active', view === 'json');
   updateEditorState();
 }
 
@@ -1344,17 +1388,18 @@ function setupInfoView(name) {
   const formButton = document.getElementById(`switch-${name}-form`);
   const jsonButton = document.getElementById(`switch-${name}-json`);
   const state = { formViewEl, jsonViewEl, formButton, jsonButton };
-  formButton.addEventListener('click', () => setInfoView(name, 'form'));
-  jsonButton.addEventListener('click', () => setInfoView(name, 'json'));
+  formButton?.addEventListener('click', () => setInfoView(name, 'form'));
+  jsonButton?.addEventListener('click', () => setInfoView(name, 'json'));
   return state;
 }
 
 function setInfoView(name, mode) {
   const state = infoViews[name];
-  state.formViewEl.classList.toggle('is-hidden', mode !== 'form');
-  state.jsonViewEl.classList.toggle('is-hidden', mode !== 'json');
-  state.formButton.classList.toggle('is-active', mode === 'form');
-  state.jsonButton.classList.toggle('is-active', mode === 'json');
+  if (!state) return;
+  state.formViewEl?.classList.toggle('is-hidden', mode !== 'form');
+  state.jsonViewEl?.classList.toggle('is-hidden', mode !== 'json');
+  state.formButton?.classList.toggle('is-active', mode === 'form');
+  state.jsonButton?.classList.toggle('is-active', mode === 'json');
 }
 
 function renderKeyValue(container, entries) {
@@ -1389,13 +1434,131 @@ function renderTimeline(container, items) {
   }
 }
 
-function renderLogTimeline(container, logs) {
-  renderTimeline(container, logs.map((line, index) => ({
-    time: `#${index + 1}`,
-    title: '运行日志',
-    details: line
-  })));
+const ANSI_RE = /\x1b\[[0-9;]*[a-zA-Z]|\[(?:0|1|3[0-7]|9[0-7]|38;5;\d+)m/g;
+const SINGBOX_LINE_HINT_RE = /^(?:\+?\d{4}\s+\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+|\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+)/;
+const LEVEL_RE = /^(INFO|WARN|WARNING|ERROR|DEBUG|TRACE|FATAL|PANIC)\b\s*/i;
+const SINGBOX_CONTENT_HINT_RE = /^(?:inbound\/|outbound\/|router:|dns:|network:|\[\d+)/i;
+
+function formatLocalDateTime(dateObj) {
+  if (!(dateObj instanceof Date) || Number.isNaN(dateObj.getTime())) return '';
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${dateObj.getFullYear()}-${pad(dateObj.getMonth() + 1)}-${pad(dateObj.getDate())} ${pad(dateObj.getHours())}:${pad(dateObj.getMinutes())}:${pad(dateObj.getSeconds())}`;
 }
+
+function parseLogEntry(rawLine) {
+  let text = String(rawLine || '').replace(ANSI_RE, '').trim();
+  let timeText = '';
+  let source = 'app';
+  let level = '';
+
+  // Outer RFC3339 timestamp added by appendRuntimeLog
+  const outerTsMatch = text.match(/^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))\s+(.*)$/);
+  if (outerTsMatch) {
+    const parsed = new Date(outerTsMatch[1]);
+    timeText = formatLocalDateTime(parsed) || outerTsMatch[1];
+    text = outerTsMatch[2].trim();
+  }
+
+  // Inner sing-box timestamp e.g. "+0800 2026-12-21 19:09:15 " or "2026-12-21 19:09:15 "
+  const innerTsMatch = text.match(/^(?:([+-]\d{4})\s+)?(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2})\s+(.*)$/);
+  if (innerTsMatch) {
+    source = 'sing-box';
+    const tz = innerTsMatch[1] ? `${innerTsMatch[1].slice(0, 3)}:${innerTsMatch[1].slice(3)}` : '';
+    const parsed = tz ? new Date(`${innerTsMatch[2]}T${innerTsMatch[3]}${tz}`) : new Date(`${innerTsMatch[2]}T${innerTsMatch[3]}`);
+    timeText = formatLocalDateTime(parsed) || `${innerTsMatch[2]} ${innerTsMatch[3]}`;
+    text = innerTsMatch[4].trim();
+  }
+
+  const levelMatch = text.match(LEVEL_RE);
+  if (levelMatch) {
+    const rawLevel = levelMatch[1].toUpperCase();
+    level = rawLevel === 'WARNING' ? 'WARN' : rawLevel;
+    text = text.slice(levelMatch[0].length).trim();
+    if (source !== 'sing-box' && SINGBOX_CONTENT_HINT_RE.test(text)) {
+      source = 'sing-box';
+    }
+  } else if (SINGBOX_LINE_HINT_RE.test(text) || SINGBOX_CONTENT_HINT_RE.test(text)) {
+    source = 'sing-box';
+  }
+
+  // Also detect plain sing-box startup/exit lifecycle messages as app source
+  if (/^(sing-box started|sing-box exited|runtime stop|auto |subscription |applied group|config applied|node config applied|stopping sing-box)/i.test(text)) {
+    source = 'app';
+  }
+
+  return { time: timeText, source, level, message: text || rawLine };
+}
+
+let lastLogRenderKey = '';
+
+function renderLogTimeline(container, logs) {
+  if (!container) return;
+  const list = Array.isArray(logs) ? logs : [];
+  const keyword = String(logsFilterKeywordEl?.value || '').trim().toLowerCase();
+  const sourceFilter = String(logsFilterSourceEl?.value || 'all');
+  const levelFilter = String(logsFilterLevelEl?.value || 'all').toUpperCase();
+  const renderKey = `${list.length}|${list[0] || ''}|${list[list.length - 1] || ''}|${keyword}|${sourceFilter}|${levelFilter}`;
+  if (renderKey === lastLogRenderKey && container.childNodes.length > 0) {
+    return;
+  }
+  lastLogRenderKey = renderKey;
+
+  const parsed = list.map((line) => parseLogEntry(line)).reverse();
+  const filtered = parsed.filter((entry) => {
+    if (sourceFilter !== 'all' && entry.source !== sourceFilter) return false;
+    if (levelFilter !== 'ALL' && entry.level !== levelFilter) return false;
+    if (keyword) {
+      const hay = `${entry.time} ${entry.source} ${entry.level} ${entry.message}`.toLowerCase();
+      if (!hay.includes(keyword)) return false;
+    }
+    return true;
+  });
+
+  if (logsFilterCountEl) {
+    logsFilterCountEl.textContent = (keyword || sourceFilter !== 'all' || levelFilter !== 'ALL')
+      ? `显示 ${filtered.length} / ${parsed.length} 条`
+      : `${parsed.length} 条`;
+  }
+
+  container.innerHTML = '';
+  if (!filtered.length) {
+    const empty = document.createElement('div');
+    empty.className = 'timeline-item';
+    empty.innerHTML = `<div class="title">${parsed.length ? '没有匹配的日志' : '暂无日志'}</div>`;
+    container.appendChild(empty);
+    return;
+  }
+
+  const fragment = document.createDocumentFragment();
+  for (const entry of filtered) {
+    const row = document.createElement('div');
+    row.className = 'log-row';
+    const sourceBadge = entry.source === 'sing-box'
+      ? '<span class="log-badge log-badge-singbox">sing-box</span>'
+      : '<span class="log-badge log-badge-app">程序</span>';
+    const levelBadge = entry.level
+      ? `<span class="log-badge log-level-${entry.level.toLowerCase()}">${escapeHtml(entry.level)}</span>`
+      : '';
+    row.innerHTML = `
+      <span class="log-time">${escapeHtml(entry.time || '')}</span>
+      ${sourceBadge}
+      ${levelBadge}
+      <span class="log-message">${escapeHtml(entry.message)}</span>
+    `;
+    fragment.appendChild(row);
+  }
+  container.appendChild(fragment);
+}
+
+logsFilterKeywordEl?.addEventListener('input', () => renderLogTimeline(forms.logs, latestData.logs?.logs || []));
+logsFilterSourceEl?.addEventListener('change', () => renderLogTimeline(forms.logs, latestData.logs?.logs || []));
+logsFilterLevelEl?.addEventListener('change', () => renderLogTimeline(forms.logs, latestData.logs?.logs || []));
+logsFilterClearBtn?.addEventListener('click', () => {
+  if (logsFilterKeywordEl) logsFilterKeywordEl.value = '';
+  if (logsFilterSourceEl) logsFilterSourceEl.value = 'all';
+  if (logsFilterLevelEl) logsFilterLevelEl.value = 'all';
+  renderLogTimeline(forms.logs, latestData.logs?.logs || []);
+});
 
 function flattenObject(input, prefix = '', output = {}) {
   for (const [key, value] of Object.entries(input || {})) {
@@ -1409,13 +1572,18 @@ function flattenObject(input, prefix = '', output = {}) {
   return output;
 }
 
-function buildSubscriptionSummary(subscription) {
-  const nodes = subscription?.nodes || [];
+function buildSubscriptionSummary(subscription, config) {
+  const subNodes = subscription?.nodes || [];
+  const manualNodes = config?.nodeRegistry?.manualNodes || [];
+  const totalNodeCount = subNodes.length + manualNodes.length;
   return {
     updatedAt: subscription?.updatedAt || '',
-    nodeCount: nodes.length,
+    totalNodeCount,
+    subNodeCount: subNodes.length,
+    manualNodeCount: manualNodes.length,
+    nodeCount: totalNodeCount,
     warningCount: (subscription?.warnings || []).length,
-    firstNode: nodes[0]?.tag || '',
+    firstNode: subNodes[0]?.tag || manualNodes[0]?.tag || '',
     warnings: (subscription?.warnings || []).join(' | ')
   };
 }
@@ -1432,6 +1600,9 @@ const LABEL_MAP = {
   installedVersion: '已安装版本',
   plannedAsset: '计划资产',
   updatedAt: '更新时间',
+  totalNodeCount: '全部节点数',
+  subNodeCount: '订阅节点数',
+  manualNodeCount: '手动节点数',
   nodeCount: '节点数量',
   warningCount: '警告数量',
   firstNode: '首选节点',
@@ -1602,9 +1773,11 @@ async function startDownloadFlow() {
         assetSuffix: selectedKernelArch || kernelArchSelect.value
       });
     }
-    await post('/api/kernel/download');
+    const res = await post('/api/kernel/download');
     await load();
-    syncStatusBarWithDownload(latestData.download);
+    const ver = res?.result?.version || kernelVersionSelect.value || '';
+    const stoppedNote = res?.result?.stoppedRunning ? '（已自动停止运行中的 sing-box）' : '';
+    setStatus(`sing-box 内核已成功更新${ver ? `至 ${ver}` : ''}${stoppedNote}`, 'success');
   } finally {
     downloadInFlight = false;
     setBusy(false);
@@ -1641,11 +1814,13 @@ document.getElementById('stop').onclick = () => action('停止 sing-box', async 
   await post('/api/runtime/stop');
 });
 
-document.getElementById('kernel-architecture-detect').onclick = () => action('检测当前架构', async () => {
+const kernelArchDetectBtn = document.getElementById('kernel-architecture-detect');
+if (kernelArchDetectBtn) kernelArchDetectBtn.onclick = () => action('检测当前架构', async () => {
   await detectArchitectureAndLoadReleases();
 });
 
-document.getElementById('kernel-check').onclick = () => action('检查内核版本', async () => {
+const kernelCheckBtn = document.getElementById('kernel-check');
+if (kernelCheckBtn) kernelCheckBtn.onclick = () => action('检查内核版本', async () => {
   await Promise.all([api('/api/kernel/status'), api('/api/kernel/releases')]);
 });
 
@@ -1740,13 +1915,13 @@ async function checkAppUpdates() {
             }
             if (appUpdateBadge) {
               appUpdateBadge.className = 'editor-status is-saved';
-              appUpdateBadge.textContent = '已更新至最新';
+              appUpdateBadge.textContent = applyData.restartRequired ? '下载完成（需重启生效）' : '已更新至最新';
             }
             if (appUpdateCurrent) appUpdateCurrent.textContent = applyData.displayVersion;
             const appVerEl = document.getElementById('app-version');
             if (appVerEl) appVerEl.textContent = applyData.displayVersion;
             appUpdateApplyBtn.classList.add('is-hidden');
-            setStatus(`程序版本已成功更新至 ${applyData.displayVersion}`, 'success');
+            setStatus(applyData.message || `程序版本已成功更新至 ${applyData.displayVersion}，请重启程序以生效`, 'success');
           } catch (err) {
             if (appUpdateError) {
               appUpdateError.textContent = `更新失败: ${err.message}`;
@@ -1794,7 +1969,7 @@ kernelCheckUpdatesButton.onclick = () => {
   checkAppUpdates();
 };
 
-kernelSelectVersionButton.onclick = () => action('设为计划版本', async () => {
+if (kernelSelectVersionButton) kernelSelectVersionButton.onclick = () => action('设为计划版本', async () => {
   await applySelectedArchitectureAndLoadReleases();
   if (!kernelVersionSelect.value) throw new Error('请先选择一个内核版本');
   selectedKernelVersion = kernelVersionSelect.value;
@@ -1805,7 +1980,8 @@ kernelSelectVersionButton.onclick = () => action('设为计划版本', async () 
   });
 });
 
-document.getElementById('kernel-download').onclick = async () => {
+const kernelDownloadBtn = document.getElementById('kernel-download');
+if (kernelDownloadBtn) kernelDownloadBtn.onclick = async () => {
   try {
     setStatus('开始拉取 sing-box 内核...', 'loading');
     await startDownloadFlow();
@@ -2224,7 +2400,7 @@ document.addEventListener('input', (event) => {
   }
 });
 
-kernelArchSelect.addEventListener('change', () => {
+kernelArchSelect?.addEventListener('change', () => {
   kernelArchManuallySelected = true;
   selectedKernelArch = kernelArchSelect.value;
   const [os, archName] = kernelArchSelect.value.split('-');
@@ -2236,7 +2412,7 @@ kernelArchSelect.addEventListener('change', () => {
   };
 });
 
-kernelVersionSelect.addEventListener('change', () => {
+kernelVersionSelect?.addEventListener('change', () => {
   selectedKernelVersion = kernelVersionSelect.value;
 });
 
@@ -2273,8 +2449,8 @@ fields.appPort?.addEventListener('change', async () => {
   }
 });
 
-switchFormButton.addEventListener('click', () => switchView('form'));
-switchJsonButton.addEventListener('click', () => switchView('json'));
+switchFormButton?.addEventListener('click', () => switchView('form'));
+switchJsonButton?.addEventListener('click', () => switchView('json'));
 editor.addEventListener('input', updateEditorState);
 
 for (const button of tabButtons) {
@@ -2297,6 +2473,242 @@ for (const element of Object.values(fields)) {
 window.addEventListener('storage', (event) => {
   if (event.key === NODES_UPDATED_KEY) {
     refreshAfterNodesUpdate().catch(() => {});
+  }
+});
+
+let kernelReleaseChannel = 'stable';
+let kernelModalBusy = false;
+
+function isPrereleaseKernel(rel) {
+  if (!rel) return false;
+  if (typeof rel.prerelease === 'boolean') return rel.prerelease;
+  const v = String(rel.version || '').toLowerCase();
+  return v.includes('alpha') || v.includes('beta') || v.includes('rc');
+}
+
+function getFilteredKernelReleases(channel) {
+  const list = Array.isArray(latestData.releaseList) ? latestData.releaseList : [];
+  return list.filter((item) => (channel === 'alpha' ? isPrereleaseKernel(item) : !isPrereleaseKernel(item)));
+}
+
+function renderKernelUpdateModal() {
+  const isInstalled = Boolean(latestData.kernel?.installed);
+  const currentVer = latestData.kernel?.releaseInfo?.version || latestData.kernel?.releaseInfo?.tag_name || (isInstalled ? '未知' : '未安装');
+  if (kernelUpdateTitle) kernelUpdateTitle.textContent = isInstalled ? '检查 sing-box 内核更新' : '下载 sing-box 内核';
+  if (kernelUpdateCurrent) kernelUpdateCurrent.textContent = currentVer;
+
+  const stableReleases = getFilteredKernelReleases('stable');
+  const alphaReleases = getFilteredKernelReleases('alpha');
+  if (kernelUpdateLatestStable) kernelUpdateLatestStable.textContent = stableReleases[0]?.version || '暂无';
+  if (kernelUpdateLatestAlpha) kernelUpdateLatestAlpha.textContent = alphaReleases[0]?.version || '暂无';
+
+  kernelChannelStableBtn?.classList.toggle('is-active', kernelReleaseChannel === 'stable');
+  kernelChannelAlphaBtn?.classList.toggle('is-active', kernelReleaseChannel === 'alpha');
+
+  if (kernelUpdateVersionSelect) {
+    const channelList = kernelReleaseChannel === 'alpha' ? alphaReleases : stableReleases;
+    const prevValue = kernelUpdateVersionSelect.value;
+    kernelUpdateVersionSelect.innerHTML = '';
+    if (!channelList.length) {
+      const opt = document.createElement('option');
+      opt.value = '';
+      opt.textContent = kernelReleaseChannel === 'alpha' ? '暂无 Alpha 版本' : '暂无正式版本';
+      kernelUpdateVersionSelect.appendChild(opt);
+      kernelUpdateVersionSelect.disabled = true;
+      if (kernelUpdateApplyBtn) kernelUpdateApplyBtn.disabled = true;
+    } else {
+      for (const rel of channelList) {
+        const opt = document.createElement('option');
+        opt.value = rel.version;
+        const dateText = rel.publishedAt ? ` (${new Date(rel.publishedAt).toLocaleDateString()})` : '';
+        opt.textContent = `${rel.version}${dateText}`;
+        kernelUpdateVersionSelect.appendChild(opt);
+      }
+      if (prevValue && channelList.some((r) => r.version === prevValue)) {
+        kernelUpdateVersionSelect.value = prevValue;
+      } else {
+        kernelUpdateVersionSelect.value = channelList[0].version;
+      }
+      kernelUpdateVersionSelect.disabled = kernelModalBusy;
+      if (kernelUpdateApplyBtn) kernelUpdateApplyBtn.disabled = kernelModalBusy;
+    }
+  }
+}
+
+async function refreshKernelReleaseList() {
+  if (kernelUpdateBadge) {
+    kernelUpdateBadge.className = 'editor-status';
+    kernelUpdateBadge.textContent = '获取中...';
+  }
+  if (kernelUpdateError) kernelUpdateError.classList.add('is-hidden');
+  if (kernelUpdateRefreshBtn) kernelUpdateRefreshBtn.disabled = true;
+  try {
+    const res = await post('/api/kernel/releases/update');
+    if (Array.isArray(res?.releaseList)) {
+      latestData.releaseList = res.releaseList;
+    }
+    if (res?.plannedKernel) {
+      latestData.plannedKernel = res.plannedKernel;
+    }
+    renderKernelUpdateModal();
+    if (kernelUpdateBadge) {
+      kernelUpdateBadge.className = 'editor-status is-saved';
+      kernelUpdateBadge.textContent = `已加载 ${(latestData.releaseList || []).length} 个版本`;
+    }
+  } catch (err) {
+    if (kernelUpdateBadge) {
+      kernelUpdateBadge.className = 'editor-status is-dirty';
+      kernelUpdateBadge.textContent = '获取失败';
+    }
+    if (kernelUpdateError) {
+      kernelUpdateError.textContent = `获取版本列表失败：${err.message}`;
+      kernelUpdateError.classList.remove('is-hidden');
+    }
+  } finally {
+    if (kernelUpdateRefreshBtn) kernelUpdateRefreshBtn.disabled = false;
+  }
+}
+
+function openKernelUpdateModal() {
+  if (!kernelUpdateOverlay) return;
+  if (kernelUpdateError) kernelUpdateError.classList.add('is-hidden');
+  if (kernelUpdateStatus) kernelUpdateStatus.textContent = '';
+  if (kernelUpdateProgressWrap) kernelUpdateProgressWrap.classList.add('is-hidden');
+  if (kernelUpdateProgressBar) kernelUpdateProgressBar.style.width = '0%';
+  if (kernelUpdateProgressText) kernelUpdateProgressText.textContent = '0%';
+  const currentVer = String(latestData.kernel?.releaseInfo?.version || latestData.kernel?.releaseInfo?.tag_name || '').toLowerCase();
+  kernelReleaseChannel = (currentVer.includes('alpha') || currentVer.includes('beta') || currentVer.includes('rc')) ? 'alpha' : 'stable';
+  renderKernelUpdateModal();
+  kernelUpdateOverlay.classList.remove('is-hidden');
+  kernelUpdateOverlay.setAttribute('aria-hidden', 'false');
+  refreshKernelReleaseList();
+}
+
+function closeKernelUpdateModal() {
+  if (!kernelUpdateOverlay || kernelModalBusy) return;
+  kernelUpdateOverlay.classList.add('is-hidden');
+  kernelUpdateOverlay.setAttribute('aria-hidden', 'true');
+}
+
+kernelActionButton?.addEventListener('click', openKernelUpdateModal);
+kernelUpdateCloseBtn?.addEventListener('click', closeKernelUpdateModal);
+kernelUpdateOverlay?.addEventListener('click', (e) => {
+  if (e.target === kernelUpdateOverlay) closeKernelUpdateModal();
+});
+kernelChannelStableBtn?.addEventListener('click', () => {
+  kernelReleaseChannel = 'stable';
+  renderKernelUpdateModal();
+});
+kernelChannelAlphaBtn?.addEventListener('click', () => {
+  kernelReleaseChannel = 'alpha';
+  renderKernelUpdateModal();
+});
+kernelUpdateRefreshBtn?.addEventListener('click', refreshKernelReleaseList);
+function updateKernelProgressBar(downloadState) {
+  const progress = downloadState?.progress || {};
+  const stage = String(progress.stage || '');
+  const stageLabels = {
+    prepare: '准备下载',
+    download: '正在下载',
+    extract: '正在解压',
+    search: '正在定位内核',
+    install: '正在替换内核',
+    done: '安装完成',
+    error: '安装失败'
+  };
+  const label = stageLabels[stage] || progress.message || '处理中';
+  const percent = typeof progress.percent === 'number' && Number.isFinite(progress.percent)
+    ? Math.max(0, Math.min(100, progress.percent))
+    : null;
+  if (kernelUpdateProgressWrap) kernelUpdateProgressWrap.classList.remove('is-hidden');
+  if (kernelUpdateProgressBar && percent !== null) {
+    kernelUpdateProgressBar.style.width = `${percent.toFixed(1)}%`;
+  }
+  let detail = label;
+  if (typeof progress.downloadedBytes === 'number' && typeof progress.totalBytes === 'number' && progress.totalBytes > 0) {
+    const dlMB = (progress.downloadedBytes / (1024 * 1024)).toFixed(1);
+    const totalMB = (progress.totalBytes / (1024 * 1024)).toFixed(1);
+    detail = `${label}：${dlMB} MB / ${totalMB} MB`;
+  }
+  if (kernelUpdateProgressText) {
+    kernelUpdateProgressText.textContent = percent !== null ? `${percent.toFixed(0)}% · ${detail}` : detail;
+  }
+  if (kernelUpdateStatus && (downloadState?.active || stage === 'done')) {
+    kernelUpdateStatus.textContent = detail;
+  }
+}
+
+kernelUpdateApplyBtn?.addEventListener('click', async () => {
+  const version = kernelUpdateVersionSelect?.value;
+  if (!version) return;
+  kernelModalBusy = true;
+  downloadInFlight = true;
+  if (kernelUpdateError) kernelUpdateError.classList.add('is-hidden');
+  if (kernelUpdateProgressWrap) kernelUpdateProgressWrap.classList.remove('is-hidden');
+  if (kernelUpdateProgressBar) kernelUpdateProgressBar.style.width = '0%';
+  if (kernelUpdateProgressText) kernelUpdateProgressText.textContent = '0% · 准备下载';
+  if (kernelUpdateApplyBtn) {
+    kernelUpdateApplyBtn.disabled = true;
+    kernelUpdateApplyBtn.textContent = '下载安装中...';
+  }
+  if (kernelUpdateRefreshBtn) kernelUpdateRefreshBtn.disabled = true;
+  if (kernelUpdateCloseBtn) kernelUpdateCloseBtn.disabled = true;
+  if (kernelUpdateVersionSelect) kernelUpdateVersionSelect.disabled = true;
+  if (kernelUpdateBadge) {
+    kernelUpdateBadge.className = 'editor-status';
+    kernelUpdateBadge.textContent = '下载中...';
+  }
+  if (kernelUpdateStatus) kernelUpdateStatus.textContent = `正在下载并安装 ${version}...`;
+  let progressPollInFlight = false;
+  const progressTimer = setInterval(async () => {
+    if (progressPollInFlight) return;
+    progressPollInFlight = true;
+    try {
+      const state = await api('/api/kernel/download');
+      updateKernelProgressBar(state);
+    } catch {
+      // ignore transient poll error
+    } finally {
+      progressPollInFlight = false;
+    }
+  }, 300);
+  try {
+    await post('/api/kernel/plan', { version });
+    const res = await post('/api/kernel/download');
+    await load();
+    if (kernelUpdateProgressBar) kernelUpdateProgressBar.style.width = '100%';
+    if (kernelUpdateProgressText) kernelUpdateProgressText.textContent = '100% · 安装完成';
+    const installedVer = res?.result?.version || version;
+    const stoppedNote = res?.result?.stoppedRunning ? '（已自动停止运行中的 sing-box）' : '';
+    const msg = `sing-box 内核已成功更新至 ${installedVer}${stoppedNote}`;
+    if (kernelUpdateBadge) {
+      kernelUpdateBadge.className = 'editor-status is-saved';
+      kernelUpdateBadge.textContent = '安装完成';
+    }
+    if (kernelUpdateStatus) kernelUpdateStatus.textContent = msg;
+    setStatus(msg, 'success');
+    renderKernelUpdateModal();
+  } catch (err) {
+    if (kernelUpdateBadge) {
+      kernelUpdateBadge.className = 'editor-status is-dirty';
+      kernelUpdateBadge.textContent = '安装失败';
+    }
+    if (kernelUpdateError) {
+      kernelUpdateError.textContent = `下载或安装失败：${err.message}`;
+      kernelUpdateError.classList.remove('is-hidden');
+    }
+    setStatus(`拉取 sing-box 内核失败：${err.message}`, 'error');
+  } finally {
+    clearInterval(progressTimer);
+    kernelModalBusy = false;
+    downloadInFlight = false;
+    if (kernelUpdateApplyBtn) {
+      kernelUpdateApplyBtn.disabled = false;
+      kernelUpdateApplyBtn.textContent = '下载并安装所选版本';
+    }
+    if (kernelUpdateRefreshBtn) kernelUpdateRefreshBtn.disabled = false;
+    if (kernelUpdateCloseBtn) kernelUpdateCloseBtn.disabled = false;
+    if (kernelUpdateVersionSelect) kernelUpdateVersionSelect.disabled = false;
   }
 });
 
@@ -2326,7 +2738,7 @@ setInterval(() => {
       const downloading = syncStatusBarWithDownload(latestData.download);
       if (downloading) {
         setBusy(false);
-      } else if (!statusBar.classList.contains('is-error') && !statusBar.classList.contains('is-success') && !statusBar.classList.contains('is-loading')) {
+      } else if (statusBar && !statusBar.classList.contains('is-error') && !statusBar.classList.contains('is-success') && !statusBar.classList.contains('is-loading')) {
         setStatus('准备就绪', 'idle');
       }
     })

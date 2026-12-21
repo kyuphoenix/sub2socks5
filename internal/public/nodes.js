@@ -1,3 +1,5 @@
+import { showUnsavedConfirmModal } from '/theme.js';
+
 const statusEl = document.getElementById('node-status');
 const groupsEl = document.getElementById('groups');
 const chainsEl = document.getElementById('chains');
@@ -32,6 +34,21 @@ let groupsSectionCollapsed = false;
 let chainsSectionCollapsed = false;
 let runtimeDelayRefreshInFlight = false;
 
+let savedNodesSnapshot = '';
+
+function getNodesSnapshot() {
+  return JSON.stringify({
+    groups: state.groups || [],
+    chains: state.chains || [],
+    manualNodes: state.manualNodes || [],
+    disabledSubscriptionTags: state.disabledSubscriptionTags || []
+  });
+}
+
+function hasUnsavedChanges() {
+  return Boolean(savedNodesSnapshot) && getNodesSnapshot() !== savedNodesSnapshot;
+}
+
 async function load() {
   const response = await fetch('/api/nodes');
   const data = await response.json();
@@ -44,6 +61,7 @@ async function load() {
     chains: Array.isArray(data.chains) ? data.chains : [],
     fallbackStates: data.fallbackStates || {}
   };
+  savedNodesSnapshot = getNodesSnapshot();
   mergeNodeDelayResults(data.nodeDelays);
   const appVersionEl = document.getElementById('app-version');
   if (appVersionEl && (data.displayVersion || data.appVersion)) {
@@ -117,7 +135,7 @@ function renderGroups() {
     return;
   }
 
-  const selectableNodes = getSelectableNodesWithoutChains();
+  const selectableNodes = getSelectableBaseNodes();
   for (const [index, group] of state.groups.entries()) {
     groupsEl.appendChild(buildGroupPanel(index, group, selectableNodes));
   }
@@ -190,8 +208,9 @@ function buildGroupPanel(index, group, selectableNodes) {
         <button type="button" class="member-add" data-add-keyword-members="${index}">按关键词添加</button>
       </div>
       <div class="member-selector">${renderGroupMembers(index, group, selectableNodes)}</div>
-      <div class="section-heading-actions">
-        <button type="button" data-remove-group="${index}">删除</button>
+      <div class="member-selector-actions">
+        <button type="button" class="member-add" data-add-member="${index}" ${selectableNodes.filter((node) => !(Array.isArray(group.members) ? group.members : []).includes(node.tag)).length ? '' : 'disabled'}>+ 添加节点</button>
+        <button type="button" class="danger-button" data-remove-group="${index}">删除</button>
       </div>
     </div>
   `;
@@ -234,9 +253,10 @@ function renderChains() {
         <div class="form-grid">
           <label><span>名称</span><input data-kind="chain" data-index="${index}" data-field="tag" value="${escapeHtmlAttr(chain.tag || '')}" /></label>
         </div>
-        <div class="member-selector">${renderChainMembers(index, chain, selectableNodes)}</div>
-        <div class="section-heading-actions">
-          <button type="button" data-remove-chain="${index}">删除</button>
+        <div class="member-selector">${renderChainMembers(index, chain, selectableNodes.filter((n) => n.tag !== chain.tag))}</div>
+        <div class="member-selector-actions">
+          <button type="button" class="member-add" data-add-chain-member="${index}" ${selectableNodes.filter((n) => n.tag !== chain.tag && !(Array.isArray(chain.members) ? chain.members : []).includes(n.tag)).length ? '' : 'disabled'}>+ 添加节点</button>
+          <button type="button" class="danger-button" data-remove-chain="${index}">删除</button>
         </div>
       </div>
     `;
@@ -246,32 +266,30 @@ function renderChains() {
 
 function renderGroupMembers(index, group, selectableNodes) {
   const selected = Array.isArray(group.members) ? group.members : [];
+  if (!selected.length) return '';
   const rows = selected.map((memberTag, memberIndex) => `
     <div class="member-row">
       <select data-group-member-select="${index}" data-member-index="${memberIndex}">
         ${buildMemberOptions(selectableNodes, selected, memberTag)}
       </select>
-      <button type="button" class="member-remove" data-remove-member="${index}" data-member-index="${memberIndex}">删除</button>
+      <button type="button" class="member-remove" data-remove-member="${index}" data-member-index="${memberIndex}" title="移除该节点">×</button>
     </div>
   `);
-  const remaining = selectableNodes.filter((node) => !selected.includes(node.tag));
-  rows.push(`<button type="button" class="member-add" data-add-member="${index}" ${remaining.length ? '' : 'disabled'}>+ 添加节点</button>`);
-  return rows.join('');
+  return `<div class="member-selector-grid">${rows.join('')}</div>`;
 }
 
 function renderChainMembers(index, chain, selectableNodes) {
   const selected = Array.isArray(chain.members) ? chain.members : [];
+  if (!selected.length) return '';
   const rows = selected.map((memberTag, memberIndex) => `
     <div class="member-row">
       <select data-chain-member-select="${index}" data-member-index="${memberIndex}">
         ${buildMemberOptions(selectableNodes, selected, memberTag)}
       </select>
-      <button type="button" class="member-remove" data-remove-chain-member="${index}" data-member-index="${memberIndex}">删除</button>
+      <button type="button" class="member-remove" data-remove-chain-member="${index}" data-member-index="${memberIndex}" title="移除该节点">×</button>
     </div>
   `);
-  const remaining = selectableNodes.filter((node) => !selected.includes(node.tag));
-  rows.push(`<button type="button" class="member-add" data-add-chain-member="${index}" ${remaining.length ? '' : 'disabled'}>+ 添加节点</button>`);
-  return rows.join('');
+  return `<div class="member-selector-grid">${rows.join('')}</div>`;
 }
 
 function addMatchingGroupMembers(groupIndex, keywordsText) {
@@ -305,6 +323,10 @@ function buildGroupUrlPresetOptions(currentUrl) {
     ...GROUP_TEST_URL_PRESETS.map((url) => `<option value="${escapeHtmlAttr(url)}" ${preset === url ? 'selected' : ''}>${escapeHtml(url)}</option>`),
     `<option value="custom" ${preset === 'custom' ? 'selected' : ''}>自定义</option>`
   ].join('');
+}
+
+function getSelectableBaseNodes() {
+  return state.availableOutbounds.filter((item) => !['proxy', 'auto', 'block', 'direct'].includes(item.tag) && item.source !== 'group' && item.source !== 'chain');
 }
 
 function getSelectableNodesWithoutChains() {
@@ -550,11 +572,19 @@ function escapeHtmlAttr(value) {
   return escapeHtml(value);
 }
 
-document.getElementById('back-home').addEventListener('click', () => {
+document.getElementById('back-home').addEventListener('click', async () => {
+  if (hasUnsavedChanges()) {
+    const confirmed = await showUnsavedConfirmModal('当前节点组或链式代理修改尚未保存，确定放弃修改并返回吗？');
+    if (!confirmed) return;
+  }
   window.location.href = '/';
 });
 
-document.getElementById('open-node-editor').addEventListener('click', () => {
+document.getElementById('open-node-editor').addEventListener('click', async () => {
+  if (hasUnsavedChanges()) {
+    const confirmed = await showUnsavedConfirmModal('当前节点组或链式代理修改尚未保存，确定放弃修改并前往节点编辑吗？');
+    if (!confirmed) return;
+  }
   window.location.href = '/nodes-edit.html';
 });
 
@@ -610,6 +640,7 @@ document.getElementById('save-nodes').addEventListener('click', async () => {
       throw new Error(data?.error?.message || '保存失败');
     }
     localStorage.setItem(NODES_UPDATED_KEY, String(Date.now()));
+    savedNodesSnapshot = getNodesSnapshot();
     setStatus('节点配置已保存', 'success');
     await load();
   } catch (error) {
@@ -691,7 +722,7 @@ document.addEventListener('click', (event) => {
 
   if (target.dataset.addMember) {
     const groupIndex = Number(target.dataset.addMember);
-    const selectableNodes = getSelectableNodesWithoutChains();
+    const selectableNodes = getSelectableBaseNodes();
     const selected = new Set(state.groups[groupIndex].members || []);
     const nextNode = selectableNodes.find((node) => !selected.has(node.tag));
     if (nextNode) {
@@ -718,7 +749,8 @@ document.addEventListener('click', (event) => {
 
   if (target.dataset.addChainMember) {
     const chainIndex = Number(target.dataset.addChainMember);
-    const selectableNodes = getSelectableNodesWithoutChains();
+    const chainTag = state.chains[chainIndex].tag;
+    const selectableNodes = getSelectableNodesWithoutChains().filter((n) => n.tag !== chainTag);
     const selected = new Set(state.chains[chainIndex].members || []);
     const nextNode = selectableNodes.find((node) => !selected.has(node.tag));
     if (nextNode) {
