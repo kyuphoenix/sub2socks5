@@ -53,6 +53,18 @@ func normalizeOutboundForSingBox(node map[string]any) map[string]any {
 	if t == "vless" && strings.TrimSpace(mustStr(cloned["uuid"])) == "" {
 		return nil
 	}
+	if t == "vless" {
+		if tr, ok := cloned["transport"].(map[string]any); ok {
+			trType := strings.ToLower(strings.TrimSpace(mustStr(tr["type"])))
+			if trType != "" && trType != "tcp" {
+				delete(cloned, "flow")
+			}
+			if trType == "ws" {
+				applyWSPathAndEarlyData(mustStr(tr["path"]), tr)
+				cloned["transport"] = tr
+			}
+		}
+	}
 	if t == "trojan" && strings.TrimSpace(mustStr(cloned["password"])) == "" {
 		return nil
 	}
@@ -325,7 +337,7 @@ func buildSingBoxConfig(cfg, sub map[string]any) map[string]any {
 		"inbounds":     inbounds,
 		"outbounds":    outbounds,
 		"route":        map[string]any{"auto_detect_interface": autoDetectInterface, "final": getString(routing, "routeFinal", "proxy"), "default_domain_resolver": map[string]any{"server": "dns-bootstrap", "strategy": dnsStrategy}, "rules": routeRules},
-		"experimental": map[string]any{"cache_file": map[string]any{"enabled": true, "path": "cache.db", "store_rdrc": true, "store_fakeip": true}, "clash_api": map[string]any{"external_controller": "127.0.0.1:19090", "external_ui": "", "secret": ""}},
+		"experimental": map[string]any{"cache_file": map[string]any{"enabled": true, "path": "cache.db", "store_fakeip": true}, "clash_api": map[string]any{"external_controller": "127.0.0.1:19090", "external_ui": "", "secret": ""}},
 	}
 }
 

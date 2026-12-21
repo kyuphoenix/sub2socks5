@@ -208,16 +208,49 @@ func parseClashProxy(pm map[string]any) (map[string]any, error) {
 	case "ss":
 		return map[string]any{"type": "shadowsocks", "tag": tag, "server": server, "server_port": port, "method": mustStr(pm["cipher"]), "password": mustStr(pm["password"])}, nil
 	case "trojan":
-		return map[string]any{"type": "trojan", "tag": tag, "server": server, "server_port": port, "password": mustStr(pm["password"]), "tls": map[string]any{"enabled": true, "server_name": firstNonEmpty(mustStr(pm["sni"]), server), "insecure": boolFromAny(pm["skip-cert-verify"])}}, nil
+		node := map[string]any{
+			"type":        "trojan",
+			"tag":         tag,
+			"server":      server,
+			"server_port": port,
+			"password":    mustStr(pm["password"]),
+			"tls":         buildClashTLS(pm, server, true),
+		}
+		if tr := buildClashTransport(pm); tr != nil {
+			node["transport"] = tr
+		}
+		return node, nil
 	case "vmess":
-		node := map[string]any{"type": "vmess", "tag": tag, "server": server, "server_port": port, "uuid": mustStr(pm["uuid"]), "alter_id": int(toFloat(pm["alterId"])), "security": firstNonEmpty(mustStr(pm["cipher"]), "auto")}
+		node := map[string]any{
+			"type":        "vmess",
+			"tag":         tag,
+			"server":      server,
+			"server_port": port,
+			"uuid":        mustStr(pm["uuid"]),
+			"alter_id":    int(toFloat(pm["alterId"])),
+			"security":    firstNonEmpty(mustStr(pm["cipher"]), "auto"),
+		}
+		if tls := buildClashTLS(pm, server, false); tls != nil {
+			node["tls"] = tls
+		}
+		if tr := buildClashTransport(pm); tr != nil {
+			node["transport"] = tr
+		}
 		return node, nil
 	case "vless":
 		node := map[string]any{"type": "vless", "tag": tag, "server": server, "server_port": port, "uuid": mustStr(pm["uuid"])}
-		if flow := strings.TrimSpace(mustStr(pm["flow"])); flow != "" {
-			node["flow"] = flow
+		tr := buildClashTransport(pm)
+		if tr != nil {
+			node["transport"] = tr
 		}
-		node["tls"] = map[string]any{"enabled": true, "server_name": firstNonEmpty(mustStr(pm["servername"]), mustStr(pm["sni"]), server), "insecure": boolFromAny(pm["skip-cert-verify"])}
+		if tr == nil {
+			if flow := strings.TrimSpace(mustStr(pm["flow"])); flow != "" {
+				node["flow"] = flow
+			}
+		}
+		if tls := buildClashTLS(pm, server, true); tls != nil {
+			node["tls"] = tls
+		}
 		return node, nil
 	case "tuic":
 		tls := map[string]any{
@@ -428,6 +461,19 @@ func parseManualNodeInput(raw string) map[string]any {
 		}
 	}
 	pr := parseSubscription(raw)
+	if len(pr.nodes) == 0 {
+		if yamlNodes, yamlWarnings := parseManualMihomoYAML(raw); len(yamlNodes) > 0 || len(yamlWarnings) > 0 {
+			nodes := make([]any, 0, len(yamlNodes))
+			for _, n := range yamlNodes {
+				nodes = append(nodes, n)
+			}
+			ws := make([]any, 0, len(yamlWarnings))
+			for _, w := range yamlWarnings {
+				ws = append(ws, w)
+			}
+			return map[string]any{"nodes": nodes, "warnings": ws}
+		}
+	}
 	nodes := make([]any, 0, len(pr.nodes))
 	for _, n := range pr.nodes {
 		nodes = append(nodes, n)
@@ -437,6 +483,49 @@ func parseManualNodeInput(raw string) map[string]any {
 		ws = append(ws, w)
 	}
 	return map[string]any{"nodes": nodes, "warnings": ws}
+}
+
+func parseManualMihomoYAML(raw string) ([]map[string]any, []string) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	// 1) Try standard Clash/Mihomo document with `proxies:`
+	if nodes, warnings := parseClashYAMLSubscription(trimmed); len(nodes) > 0 || len(warnings) > 0 {
+		return nodes, warnings
+	}
+	// 2) Try YAML list of proxy objects: `- name: ...\n  type: vless\n  ...`
+	var list []map[string]any
+	if err := yaml.Unmarshal([]byte(trimmed), &list); err == nil && len(list) > 0 {
+		nodes := make([]map[string]any, 0, len(list))
+		warnings := []string{}
+		for _, pm := range list {
+			if pm == nil || strings.TrimSpace(mustStr(pm["type"])) == "" {
+				continue
+			}
+			node, err := parseClashProxy(pm)
+			if err != nil {
+				warnings = append(warnings, "Mihomo YAML 节点解析失败: "+err.Error())
+				continue
+			}
+			nodes = append(nodes, node)
+		}
+		if len(nodes) > 0 || len(warnings) > 0 {
+			return nodes, warnings
+		}
+	}
+	// 3) Try single YAML proxy mapping: `name: ...\ntype: vless\nserver: ...`
+	var single map[string]any
+	if err := yaml.Unmarshal([]byte(trimmed), &single); err == nil && single != nil {
+		if strings.TrimSpace(mustStr(single["type"])) != "" && strings.TrimSpace(mustStr(single["server"])) != "" {
+			node, err := parseClashProxy(single)
+			if err != nil {
+				return nil, []string{"Mihomo YAML 节点解析失败: " + err.Error()}
+			}
+			return []map[string]any{node}, nil
+		}
+	}
+	return nil, nil
 }
 
 func parseNodeLine(line string) (map[string]any, error) {
@@ -460,14 +549,14 @@ func parseNodeLine(line string) (map[string]any, error) {
 		case "vless":
 			node["type"] = "vless"
 			node["uuid"] = u.User.Username()
-			if flow := strings.TrimSpace(u.Query().Get("flow")); flow != "" {
+			tr := buildTransportFromURL(u)
+			if tr != nil {
+				node["transport"] = tr
+			} else if flow := strings.TrimSpace(u.Query().Get("flow")); flow != "" {
 				node["flow"] = flow
 			}
 			if tls := buildTLSFromURL(u); tls != nil {
 				node["tls"] = tls
-			}
-			if transport := buildTransportFromURL(u); transport != nil {
-				node["transport"] = transport
 			}
 		case "trojan":
 			node["type"] = "trojan"
@@ -645,15 +734,116 @@ func parseHysteria2ServerPorts(raw string) []any {
 	return ports
 }
 
+func applyWSPathAndEarlyData(rawPath string, tr map[string]any) {
+	p := strings.TrimSpace(rawPath)
+	if p == "" {
+		tr["path"] = "/"
+		return
+	}
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	if u, err := url.Parse(p); err == nil {
+		q := u.Query()
+		if ed := strings.TrimSpace(q.Get("ed")); ed != "" {
+			if n := mustAtoiDefault(ed, 0); n > 0 {
+				tr["max_early_data"] = n
+				tr["early_data_header_name"] = "Sec-WebSocket-Protocol"
+				q.Del("ed")
+				u.RawQuery = q.Encode()
+				p = u.RequestURI()
+				if p == "" {
+					p = "/"
+				}
+			}
+		}
+	}
+	tr["path"] = p
+}
+
+func buildClashTLS(pm map[string]any, server string, defaultEnabled bool) map[string]any {
+	enabled := defaultEnabled
+	if rawTLS, exists := pm["tls"]; exists && rawTLS != nil {
+		enabled = boolFromAny(rawTLS)
+	}
+	realityOpts := getMap(pm, "reality-opts")
+	hasReality := len(realityOpts) > 0 && strings.TrimSpace(mustStr(realityOpts["public-key"])) != ""
+	if !enabled && !hasReality {
+		return nil
+	}
+	tls := map[string]any{
+		"enabled":     true,
+		"server_name": firstNonEmpty(mustStr(pm["servername"]), mustStr(pm["sni"]), server),
+		"insecure":    boolFromAny(pm["skip-cert-verify"]),
+	}
+	if fp := strings.TrimSpace(firstNonEmpty(mustStr(pm["client-fingerprint"]), mustStr(pm["fingerprint"]))); fp != "" {
+		tls["utls"] = map[string]any{"enabled": true, "fingerprint": fp}
+	}
+	if hasReality {
+		tls["reality"] = map[string]any{
+			"enabled":    true,
+			"public_key": strings.TrimSpace(mustStr(realityOpts["public-key"])),
+			"short_id":   emptyToNil(mustStr(realityOpts["short-id"])),
+		}
+	}
+	return tls
+}
+
+func buildClashTransport(pm map[string]any) map[string]any {
+	network := strings.ToLower(strings.TrimSpace(mustStr(pm["network"])))
+	switch network {
+	case "ws":
+		wsOpts := getMap(pm, "ws-opts")
+		tr := map[string]any{"type": "ws"}
+		applyWSPathAndEarlyData(mustStr(wsOpts["path"]), tr)
+		if headers := getMap(wsOpts, "headers"); len(headers) > 0 {
+			outHeaders := map[string]any{}
+			for k, v := range headers {
+				outHeaders[k] = mustStr(v)
+			}
+			tr["headers"] = outHeaders
+		}
+		if maxED := int(toFloat(wsOpts["max-early-data"])); maxED > 0 {
+			tr["max_early_data"] = maxED
+			hdrName := strings.TrimSpace(mustStr(wsOpts["early-data-header-name"]))
+			if hdrName == "" {
+				hdrName = "Sec-WebSocket-Protocol"
+			}
+			tr["early_data_header_name"] = hdrName
+		}
+		return tr
+	case "grpc":
+		grpcOpts := getMap(pm, "grpc-opts")
+		tr := map[string]any{"type": "grpc"}
+		if svc := strings.TrimSpace(mustStr(grpcOpts["grpc-service-name"])); svc != "" {
+			tr["service_name"] = svc
+		}
+		return tr
+	case "http", "h2":
+		opts := getMap(pm, "h2-opts")
+		if len(opts) == 0 {
+			opts = getMap(pm, "http-opts")
+		}
+		tr := map[string]any{"type": "http", "path": firstNonEmpty(mustStr(opts["path"]), "/")}
+		if host := getSlice(opts, "host"); len(host) > 0 {
+			tr["host"] = host
+		}
+		return tr
+	default:
+		return nil
+	}
+}
+
 func buildTransportFromURL(u *url.URL) map[string]any {
-	t := strings.TrimSpace(u.Query().Get("type"))
+	t := strings.ToLower(strings.TrimSpace(u.Query().Get("type")))
 	if t == "" || t == "tcp" {
 		return nil
 	}
 	q := u.Query()
 	switch t {
 	case "ws":
-		tr := map[string]any{"type": "ws", "path": firstNonEmpty(q.Get("path"), "/")}
+		tr := map[string]any{"type": "ws"}
+		applyWSPathAndEarlyData(q.Get("path"), tr)
 		if host := strings.TrimSpace(q.Get("host")); host != "" {
 			tr["headers"] = map[string]any{"Host": host}
 		}
@@ -672,10 +862,11 @@ func buildTransportFromURL(u *url.URL) map[string]any {
 }
 
 func buildVmessTransport(v map[string]any) map[string]any {
-	netType := strings.TrimSpace(getString(v, "net", ""))
+	netType := strings.ToLower(strings.TrimSpace(getString(v, "net", "")))
 	switch netType {
 	case "ws":
-		tr := map[string]any{"type": "ws", "path": firstNonEmpty(getString(v, "path", ""), "/")}
+		tr := map[string]any{"type": "ws"}
+		applyWSPathAndEarlyData(getString(v, "path", ""), tr)
 		if host := strings.TrimSpace(getString(v, "host", "")); host != "" {
 			tr["headers"] = map[string]any{"Host": host}
 		}
