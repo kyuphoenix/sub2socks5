@@ -1456,7 +1456,7 @@ function showToast(message, success) {
   toastEl.innerHTML = `${success
     ? '<span style="color:#10b981;font-size:18px">&#10003;</span>'
     : '<span style="color:#ef4444;font-size:18px">&#10007;</span>'
-  } ${message}`;
+  } ${escapeHtml(String(message ?? ''))}`;
   toastEl.style.display = 'flex';
   toastTimer = setTimeout(() => { toastEl.style.display = 'none'; }, 2500);
 }
@@ -2310,21 +2310,29 @@ load()
   })
   .catch((error) => setStatus(`初始化失败：${error.message}`, 'error'));
 
+let pollingInFlight = false;
 setInterval(() => {
+  if (document.hidden || pollingInFlight) {
+    return;
+  }
   if (currentView === 'form' && (formTouched || isFormInteracting)) {
     refreshAfterNodesUpdate().catch(() => {});
     return;
   }
 
+  pollingInFlight = true;
   Promise.all([load(), refreshAfterNodesUpdate()])
     .then(() => {
       const downloading = syncStatusBarWithDownload(latestData.download);
       if (downloading) {
         setBusy(false);
-      } else if (!statusBar.classList.contains('is-error')) {
+      } else if (!statusBar.classList.contains('is-error') && !statusBar.classList.contains('is-success') && !statusBar.classList.contains('is-loading')) {
         setStatus('准备就绪', 'idle');
       }
     })
-    .catch(() => {});
+    .catch(() => {})
+    .finally(() => {
+      pollingInFlight = false;
+    });
 }, 2000);
 

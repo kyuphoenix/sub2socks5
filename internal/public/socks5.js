@@ -256,7 +256,10 @@ document.getElementById('back-home').addEventListener('click', () => {
   window.location.href = '/';
 });
 
-document.getElementById('save-socks').addEventListener('click', async () => {
+const saveSocksButton = document.getElementById('save-socks');
+saveSocksButton.addEventListener('click', async () => {
+  if (saveSocksButton.disabled) return;
+  saveSocksButton.disabled = true;
   try {
     const seenTags = new Set();
     const seenPorts = new Set();
@@ -308,6 +311,8 @@ document.getElementById('save-socks').addEventListener('click', async () => {
     setStatus('代理服务已保存', 'success');
   } catch (error) {
     setStatus(`保存失败：${error.message}`, 'error');
+  } finally {
+    saveSocksButton.disabled = false;
   }
 });
 
@@ -408,17 +413,25 @@ document.addEventListener('click', (event) => {
     return;
   }
 
-  if (target.dataset.removePort) {
-    const index = Number(target.dataset.removePort);
+  const removeBtn = target.closest('[data-remove-port]');
+  if (removeBtn) {
+    const index = Number(removeBtn.dataset.removePort);
     if (formPorts.length > 1) {
       formPorts.splice(index, 1);
-      expandedPorts.delete(index);
+      const nextExpanded = new Set();
+      for (const idx of expandedPorts) {
+        if (idx < index) nextExpanded.add(idx);
+        else if (idx > index) nextExpanded.add(idx - 1);
+      }
+      expandedPorts.clear();
+      for (const idx of nextExpanded) expandedPorts.add(idx);
       render();
     }
     return;
   }
-  if (target.dataset.testPort) {
-    const index = Number(target.dataset.testPort);
+  const testBtn = target.closest('[data-test-port]');
+  if (testBtn) {
+    const index = Number(testBtn.dataset.testPort);
     const p = formPorts[index];
     if (p && p.listen && p.port) {
       currentTest = {
@@ -434,8 +447,9 @@ document.addEventListener('click', (event) => {
     }
     return;
   }
-  if (target.dataset.copyPort) {
-    const index = Number(target.dataset.copyPort);
+  const copyBtn = target.closest('[data-copy-port]');
+  if (copyBtn) {
+    const index = Number(copyBtn.dataset.copyPort);
     const p = formPorts[index];
     if (p && p.listen && p.port) {
       navigator.clipboard.writeText(formatProxyUrl(p)).then(
@@ -538,7 +552,7 @@ function showToast(message, success) {
   toastEl.innerHTML = `${success
     ? '<span style="color:#10b981;font-size:18px">&#10003;</span>'
     : '<span style="color:#ef4444;font-size:18px">&#10007;</span>'
-  } ${message}`;
+  } ${escapeHtml(String(message ?? ''))}`;
   toastEl.style.display = 'flex';
   toastTimer = setTimeout(() => { toastEl.style.display = 'none'; }, 2500);
 }
