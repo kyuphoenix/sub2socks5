@@ -14,6 +14,7 @@ import (
 	"path"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
@@ -29,6 +30,7 @@ type App struct {
 	subState              map[string]any
 	runtimeInfo           map[string]any
 	proc                  *exec.Cmd
+	procDone              chan struct{}
 	manualStopRequested   bool
 	autoRestartAttempts   int
 	runtimeStartedAt      time.Time
@@ -839,25 +841,117 @@ func (a *App) handleAppUpdateApply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cleanVer := strings.TrimPrefix(strings.TrimPrefix(targetVer, "v"), "V")
+	tagName := "v" + cleanVer
+	if strings.HasPrefix(targetVer, "v") || strings.HasPrefix(targetVer, "V") {
+		tagName = targetVer
+	}
+
+	releaseURL := fmt.Sprintf("https://api.github.com/repos/kyuphoenix/sub2socks5/releases/tags/%s", urlEscapePath(tagName))
+	req, err := newGitHubRequest(http.MethodGet, releaseURL)
+	if err != nil {
+		fail(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	req = req.WithContext(r.Context())
+	resp, err := (&http.Client{Timeout: 20 * time.Second}).Do(req)
+	if err != nil {
+		fail(w, http.StatusBadGateway, "获取目标 Release 信息失败: "+err.Error())
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		fail(w, http.StatusBadGateway, fmt.Sprintf("GitHub 接口返回异常: HTTP %d %s", resp.StatusCode, strings.TrimSpace(string(respBody))))
+		return
+	}
+	var rel map[string]any
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&rel); err != nil {
+		fail(w, http.StatusInternalServerError, "解析 Release 数据失败: "+err.Error())
+		return
+	}
+
+	platform := detectPlatform()
+	osName := mustStr(platform["os"])
+	archName := mustStr(platform["archName"])
+	matchedAsset := pickAppAsset(getSlice(rel, "assets"), osName, archName)
+	if matchedAsset == nil {
+		fail(w, http.StatusNotFound, fmt.Sprintf("Release %s 中未找到适配当前系统 (%s-%s) 的程序文件", tagName, osName, archName))
+		return
+	}
+	assetName := mustStr(matchedAsset["name"])
+	downloadURL := mustStr(matchedAsset["browser_download_url"])
+	expectedSize := int64(toFloat(matchedAsset["size"]))
+	if assetName == "" || downloadURL == "" {
+		fail(w, http.StatusBadGateway, "Release 安装包信息不完整")
+		return
+	}
+
+	exePath, err := os.Executable()
+	if err != nil {
+		fail(w, http.StatusInternalServerError, "定位当前程序路径失败: "+err.Error())
+		return
+	}
+	if resolved, err := filepath.EvalSymlinks(exePath); err == nil {
+		exePath = resolved
+	}
+
+	tmpDir, err := os.MkdirTemp("", "sub2socks5-update-")
+	if err != nil {
+		fail(w, http.StatusInternalServerError, "创建更新临时目录失败: "+err.Error())
+		return
+	}
+	defer os.RemoveAll(tmpDir)
+
+	downloadedPath := filepath.Join(tmpDir, filepath.Base(assetName))
+	downloadCtx, cancel := context.WithTimeout(r.Context(), kernelDownloadTimeout)
+	defer cancel()
+	if _, err := downloadKernelArchive(downloadCtx, newKernelDownloadClient(), downloadURL, downloadedPath, expectedSize, maxKernelArchiveBytes, kernelDownloadIdleTimeout, nil); err != nil {
+		fail(w, http.StatusBadGateway, "下载更新程序失败: "+err.Error())
+		return
+	}
+
+	newBinPath := downloadedPath
+	if strings.HasSuffix(strings.ToLower(assetName), ".zip") {
+		extractDir := filepath.Join(tmpDir, "extract")
+		if err := os.MkdirAll(extractDir, 0o755); err != nil {
+			fail(w, http.StatusInternalServerError, "创建解压目录失败: "+err.Error())
+			return
+		}
+		if err := extractZip(downloadedPath, extractDir); err != nil {
+			fail(w, http.StatusInternalServerError, "解压更新包失败: "+err.Error())
+			return
+		}
+		found, err := findAppBinaryFile(extractDir, osName)
+		if err != nil {
+			fail(w, http.StatusInternalServerError, "解压包中未找到可执行文件: "+err.Error())
+			return
+		}
+		newBinPath = found
+	}
+
+	if err := replaceSelfExecutable(exePath, newBinPath); err != nil {
+		fail(w, http.StatusInternalServerError, "替换程序文件失败: "+err.Error())
+		return
+	}
 
 	a.mu.RLock()
 	rootDir := a.rootDir
 	a.mu.RUnlock()
-
-	var updatedFile bool
 	if rootDir != "" {
 		versionFile := filepath.Join(rootDir, "version")
-		if err := os.WriteFile(versionFile, []byte(cleanVer+"\n"), 0o644); err == nil {
-			updatedFile = true
+		if _, err := os.Stat(versionFile); err == nil {
+			_ = os.WriteFile(versionFile, []byte(cleanVer+"\n"), 0o644)
 		}
 	}
 
+	displayVer := formatDisplayVersion(cleanVer)
 	ok(w, map[string]any{
-		"ok":             true,
-		"version":        cleanVer,
-		"displayVersion": formatDisplayVersion(cleanVer),
-		"updatedFile":    updatedFile,
-		"message":        fmt.Sprintf("程序版本已更新至 %s", formatDisplayVersion(cleanVer)),
+		"ok":              true,
+		"version":         cleanVer,
+		"displayVersion":  displayVer,
+		"assetName":       assetName,
+		"restartRequired": true,
+		"message":         fmt.Sprintf("已下载并替换程序至 %s，请重启程序以生效", displayVer),
 	})
 }
 
@@ -1249,6 +1343,7 @@ func (a *App) startRuntimeLockedWithRestartReset(resetRestartAttempts bool) erro
 	if a.proc != nil && a.proc.Process != nil {
 		_ = a.proc.Process.Kill()
 		a.proc = nil
+		a.procDone = nil
 	}
 	bin, err := a.resolveSingBoxBinaryPathLocked()
 	if err != nil {
@@ -1268,17 +1363,21 @@ func (a *App) startRuntimeLockedWithRestartReset(resetRestartAttempts bool) erro
 	}
 	a.manualStopRequested = false
 	a.recordRuntimeStartedLocked(time.Now(), resetRestartAttempts)
+	done := make(chan struct{})
 	a.proc = cmd
+	a.procDone = done
 	a.runtimeInfo["state"] = "running"
 	a.runtimeInfo["running"] = true
 	a.appendRuntimeLog("sing-box started")
 	go a.captureLogs(stdout)
 	go a.captureLogs(stderr)
-	go func(c *exec.Cmd) {
+	go func(c *exec.Cmd, ch chan struct{}) {
+		defer close(ch)
 		waitErr := c.Wait()
 		a.mu.Lock()
 		if a.proc == c {
 			a.proc = nil
+			a.procDone = nil
 			a.runtimeInfo["state"] = "stopped"
 			a.runtimeInfo["running"] = false
 			if waitErr != nil {
@@ -1295,7 +1394,7 @@ func (a *App) startRuntimeLockedWithRestartReset(resetRestartAttempts bool) erro
 			}
 		}
 		a.mu.Unlock()
-	}(cmd)
+	}(cmd, done)
 	return nil
 }
 
@@ -1347,6 +1446,7 @@ func (a *App) handleRuntimeStop(w http.ResponseWriter, r *http.Request) {
 	if a.proc != nil && a.proc.Process != nil {
 		_ = a.proc.Process.Kill()
 		a.proc = nil
+		a.procDone = nil
 	}
 	a.runtimeInfo["state"] = "stopped"
 	a.runtimeInfo["running"] = false
@@ -1669,9 +1769,16 @@ func (a *App) kernelStatus() map[string]any {
 	return map[string]any{"installed": installed, "binaryPath": p, "platform": detectPlatform(), "releaseInfo": releaseInfo}
 }
 
+var ansiEscapeRe = regexp.MustCompile(`\x1b\[[0-9;]*[a-zA-Z]`)
+
+func stripANSI(s string) string {
+	return ansiEscapeRe.ReplaceAllString(s, "")
+}
+
 func (a *App) appendRuntimeLog(msg string) {
+	clean := stripANSI(msg)
 	logs := getStringSlice(a.runtimeInfo, "logs")
-	logs = append(logs, time.Now().Format(time.RFC3339)+" "+msg)
+	logs = append(logs, time.Now().Format(time.RFC3339)+" "+clean)
 	if len(logs) > 1000 {
 		logs = logs[len(logs)-1000:]
 	}
@@ -1693,7 +1800,7 @@ func (a *App) captureLogs(r io.ReadCloser) {
 			}
 			lineBytes = append(append([]byte(nil), lineBytes...), runtimeLogTruncatedSuffix...)
 		}
-		line := strings.TrimSpace(strings.ToValidUTF8(string(lineBytes), "?"))
+		line := strings.TrimSpace(stripANSI(strings.ToValidUTF8(string(lineBytes), "?")))
 		if line != "" {
 			a.mu.Lock()
 			a.appendRuntimeLog(line)

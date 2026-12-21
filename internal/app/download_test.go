@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -97,5 +98,34 @@ func TestSafeExtractPathBlocksTraversal(t *testing.T) {
 	}
 	if !strings.HasSuffix(got, filepath.Join("sing-box-1.0", "sing-box.exe")) {
 		t.Fatalf("unexpected extracted path: %s", got)
+	}
+}
+
+func TestReplaceFileAtomicOverwritesExisting(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "new.bin")
+	dst := filepath.Join(dir, "target.bin")
+	if err := os.WriteFile(dst, []byte("old-content"), 0o644); err != nil {
+		t.Fatalf("write old dst: %v", err)
+	}
+	if err := os.WriteFile(src, []byte("new-content"), 0o644); err != nil {
+		t.Fatalf("write src: %v", err)
+	}
+	if err := replaceFileAtomic(src, dst, 0o755); err != nil {
+		t.Fatalf("replaceFileAtomic failed: %v", err)
+	}
+	got, err := os.ReadFile(dst)
+	if err != nil {
+		t.Fatalf("read dst: %v", err)
+	}
+	if string(got) != "new-content" {
+		t.Fatalf("expected new-content, got %q", string(got))
+	}
+}
+
+func TestStopRuntimeForKernelReplaceNoopWhenStopped(t *testing.T) {
+	app := newConcurrencyTestApp(t)
+	if app.stopRuntimeForKernelReplace() {
+		t.Fatal("expected false when no process is running")
 	}
 }

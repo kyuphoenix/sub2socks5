@@ -21,8 +21,10 @@ func listReleases(platform map[string]any) ([]any, error) {
 	return listReleasesWithContext(context.Background(), platform)
 }
 
+const maxGitHubReleasesBodyBytes int64 = 16 << 20
+
 func listReleasesWithContext(ctx context.Context, platform map[string]any) ([]any, error) {
-	req, err := newGitHubRequest(http.MethodGet, "https://api.github.com/repos/SagerNet/sing-box/releases?per_page=20")
+	req, err := newGitHubRequest(http.MethodGet, "https://api.github.com/repos/SagerNet/sing-box/releases?per_page=30")
 	if err != nil {
 		return nil, err
 	}
@@ -35,20 +37,40 @@ func listReleasesWithContext(ctx context.Context, platform map[string]any) ([]an
 	if resp.StatusCode >= 400 {
 		return nil, fmt.Errorf("Failed to fetch sing-box releases: HTTP %d", resp.StatusCode)
 	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxGitHubReleasesBodyBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(body)) > maxGitHubReleasesBodyBytes {
+		return nil, fmt.Errorf("GitHub releases response exceeds %d MiB", maxGitHubReleasesBodyBytes>>20)
+	}
 	var raw []map[string]any
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&raw); err != nil {
+	if err := json.Unmarshal(body, &raw); err != nil {
 		return nil, err
 	}
 	out := []any{}
 	suffix := mustStr(platform["assetSuffix"])
 	for _, rel := range raw {
+		if getBool(rel, "draft", false) {
+			continue
+		}
 		assets, _ := rel["assets"].([]any)
 		asset := pickAsset(assets, suffix)
 		if asset == nil {
 			continue
 		}
+		version := mustStr(rel["tag_name"])
+		isPre := getBool(rel, "prerelease", false)
+		if !isPre {
+			lowerVer := strings.ToLower(version)
+			if strings.Contains(lowerVer, "alpha") || strings.Contains(lowerVer, "beta") || strings.Contains(lowerVer, "rc") {
+				isPre = true
+			}
+		}
 		out = append(out, map[string]any{
-			"version":     mustStr(rel["tag_name"]),
+			"version":     version,
+			"name":        mustStr(rel["name"]),
+			"prerelease":  isPre,
 			"publishedAt": mustStr(rel["published_at"]),
 			"assetName":   mustStr(asset["name"]),
 			"downloadUrl": mustStr(asset["browser_download_url"]),
@@ -374,15 +396,12 @@ func (a *App) downloadKernel(ctx context.Context, release map[string]any) (map[s
 	a.pushDownloadStepLocked("search", "Locating executable file", map[string]any{"executableName": exe})
 	a.mu.Unlock()
 	binTarget := filepath.Join(a.binDir, exe)
-	b, err := os.ReadFile(binSource)
-	if err != nil {
-		return nil, err
-	}
-	if err := os.WriteFile(binTarget, b, 0o755); err != nil {
+	stoppedRunning := a.stopRuntimeForKernelReplace()
+	if err := replaceFileAtomic(binSource, binTarget, 0o755); err != nil {
 		return nil, err
 	}
 	a.mu.Lock()
-	a.pushDownloadStepLocked("install", "Installing kernel binary", map[string]any{"binaryTarget": binTarget})
+	a.pushDownloadStepLocked("install", "Installing kernel binary", map[string]any{"binaryTarget": binTarget, "stoppedRunning": stoppedRunning})
 	a.mu.Unlock()
 	_ = writeJSON(filepath.Join(a.binDir, "sing-box-version.json"), release)
 	a.mu.Lock()
@@ -391,10 +410,167 @@ func (a *App) downloadKernel(ctx context.Context, release map[string]any) (map[s
 	a.cfg["app"] = appCfg
 	_ = writeJSON(filepath.Join(a.dataDir, "app-config.json"), a.cfg)
 	a.mu.Unlock()
+	doneMsg := "Kernel installation completed"
+	if stoppedRunning {
+		doneMsg = "Kernel installation completed (running sing-box was stopped)"
+	}
 	a.mu.Lock()
-	a.pushDownloadStepLocked("done", "Kernel installation completed", map[string]any{"binaryPath": filepath.ToSlash(filepath.Join("internal", "bin", exe))})
+	a.pushDownloadStepLocked("done", doneMsg, map[string]any{"binaryPath": filepath.ToSlash(filepath.Join("internal", "bin", exe)), "stoppedRunning": stoppedRunning, "percent": 100})
 	a.mu.Unlock()
-	return map[string]any{"ok": true, "binaryPath": filepath.ToSlash(filepath.Join("internal", "bin", exe)), "version": release["version"], "assetName": assetName}, nil
+	return map[string]any{
+		"ok":             true,
+		"binaryPath":     filepath.ToSlash(filepath.Join("internal", "bin", exe)),
+		"version":        release["version"],
+		"assetName":      assetName,
+		"stoppedRunning": stoppedRunning,
+	}, nil
+}
+
+func (a *App) stopRuntimeForKernelReplace() bool {
+	a.mu.Lock()
+	cmd := a.proc
+	done := a.procDone
+	if cmd == nil || cmd.Process == nil {
+		a.mu.Unlock()
+		return false
+	}
+	a.manualStopRequested = true
+	a.autoRestartAttempts = 0
+	_ = cmd.Process.Kill()
+	a.proc = nil
+	a.procDone = nil
+	a.runtimeInfo["state"] = "stopped"
+	a.runtimeInfo["running"] = false
+	a.appendRuntimeLog("stopping sing-box before replacing kernel binary")
+	a.mu.Unlock()
+
+	if done != nil {
+		timer := time.NewTimer(5 * time.Second)
+		defer timer.Stop()
+		select {
+		case <-done:
+		case <-timer.C:
+		}
+	} else {
+		time.Sleep(300 * time.Millisecond)
+	}
+	return true
+}
+
+func replaceFileAtomic(srcPath, dstPath string, mode os.FileMode) error {
+	dir := filepath.Dir(dstPath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	src, err := os.Open(srcPath)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+
+	tmp, err := os.CreateTemp(dir, ".tmp-replace-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := func() { _ = os.Remove(tmpName) }
+	if _, err := io.Copy(tmp, src); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return err
+	}
+	if err := tmp.Chmod(mode); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		cleanup()
+		return err
+	}
+
+	var lastErr error
+	for attempt := 0; attempt < 5; attempt++ {
+		if err := os.Rename(tmpName, dstPath); err == nil {
+			return nil
+		} else {
+			lastErr = err
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	cleanup()
+	return fmt.Errorf("replace binary %s: %w", dstPath, lastErr)
+}
+
+func urlEscapePath(s string) string {
+	return strings.ReplaceAll(strings.TrimSpace(s), " ", "%20")
+}
+
+func findAppBinaryFile(root, osName string) (string, error) {
+	var found string
+	_ = filepath.Walk(root, func(p string, info os.FileInfo, err error) error {
+		if err != nil || info.IsDir() {
+			return nil
+		}
+		name := strings.ToLower(info.Name())
+		if osName == "windows" {
+			if strings.HasSuffix(name, ".exe") {
+				found = p
+				return io.EOF
+			}
+			return nil
+		}
+		if strings.Contains(name, "sub2socks5") {
+			found = p
+			return io.EOF
+		}
+		return nil
+	})
+	if found != "" {
+		return found, nil
+	}
+	return "", fmt.Errorf("executable not found in extracted archive")
+}
+
+func replaceSelfExecutable(exePath, newBinPath string) error {
+	if runtime.GOOS != "windows" {
+		return replaceFileAtomic(newBinPath, exePath, 0o755)
+	}
+	dir := filepath.Dir(exePath)
+	src, err := os.Open(newBinPath)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+
+	tmp, err := os.CreateTemp(dir, ".tmp-self-update-*.exe")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := func() { _ = os.Remove(tmpName) }
+	if _, err := io.Copy(tmp, src); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		cleanup()
+		return err
+	}
+
+	backupPath := exePath + ".old"
+	_ = os.Remove(backupPath)
+	if err := os.Rename(exePath, backupPath); err != nil {
+		cleanup()
+		return fmt.Errorf("backup running executable: %w", err)
+	}
+	if err := os.Rename(tmpName, exePath); err != nil {
+		_ = os.Rename(backupPath, exePath)
+		cleanup()
+		return fmt.Errorf("install updated executable: %w", err)
+	}
+	return nil
 }
 
 func (a *App) pushDownloadStepLocked(stage, message string, details map[string]any) {
