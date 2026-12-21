@@ -8,7 +8,7 @@ jobs:
     name: Build Binaries
     uses: ./.github/workflows/reusable-build.yml
     with:
-      package_zip: true
+      package_zip: false
 
   release:
     name: Publish Release
@@ -40,7 +40,7 @@ jobs:
           else
             TAG="v$RAW_VERSION"
           fi
-          NAME="sub2socks5 $TAG"
+          NAME="$TAG"
 
           echo "Detected version from repository: $RAW_VERSION"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
@@ -51,11 +51,11 @@ jobs:
         with:
           path: release-assets
 
-      - name: Collect archives
+      - name: Collect binaries
         shell: bash
         run: |
           mkdir -p release-upload
-          find release-assets -type f -name "*.zip" -exec cp {} release-upload/ \;
+          find release-assets -type f -exec cp {} release-upload/ \;
           ls -la release-upload
 
       - name: Create release
@@ -69,4 +69,4 @@ jobs:
           append_body: false
           make_latest: true
           generate_release_notes: false
-          files: release-upload/*.zip
+          files: release-upload/*
