@@ -358,3 +358,42 @@ func TestBuildSingBoxConfig_HTTPInboundAndRouting(t *testing.T) {
 		t.Fatalf("expected outbound proxy, got %s", mustStr(rm["outbound"]))
 	}
 }
+
+func TestBuildSingBoxConfig_RespectsRemoteDNSAndAutoDetectInterface(t *testing.T) {
+	cfg := map[string]any{
+		"app":     map[string]any{"logLevel": "debug"},
+		"dns":     map[string]any{"strategy": "ipv4_only", "remoteUrl": "https://dns.google:8443/custom-query", "bootstrapServer": "8.8.8.8"},
+		"routing": map[string]any{"routeFinal": "direct", "autoDetectInterface": false},
+		"nodeRegistry": map[string]any{
+			"manualNodes": []any{},
+			"groups":      []any{},
+			"chains":      []any{},
+		},
+		"ports": []any{},
+	}
+	gen := buildSingBoxConfig(cfg, map[string]any{"nodes": []any{}})
+
+	dnsCfg := getMap(gen, "dns")
+	servers := getSlice(dnsCfg, "servers")
+	if len(servers) == 0 {
+		t.Fatal("expected dns servers")
+	}
+	remote, _ := servers[0].(map[string]any)
+	if mustStr(remote["server"]) != "dns.google" {
+		t.Fatalf("expected remote dns server dns.google, got %q", mustStr(remote["server"]))
+	}
+	if mustStr(remote["path"]) != "/custom-query" {
+		t.Fatalf("expected remote dns path /custom-query, got %q", mustStr(remote["path"]))
+	}
+	if int(toFloat(remote["server_port"])) != 8443 {
+		t.Fatalf("expected remote dns server_port 8443, got %v", remote["server_port"])
+	}
+
+	route := getMap(gen, "route")
+	if got := getBool(route, "auto_detect_interface", true); got {
+		t.Fatalf("expected auto_detect_interface false, got true")
+	}
+	if mustStr(route["final"]) != "direct" {
+		t.Fatalf("expected route final direct, got %q", mustStr(route["final"]))
+	}
+}

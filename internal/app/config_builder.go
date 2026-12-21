@@ -3,6 +3,8 @@ package app
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -302,12 +304,57 @@ func buildSingBoxConfig(cfg, sub map[string]any) map[string]any {
 
 	dnsCfg := getMap(cfg, "dns")
 	routing := getMap(cfg, "routing")
+	remoteDNS := buildRemoteDNSServer(getString(dnsCfg, "remoteUrl", "https://cloudflare-dns.com/dns-query"))
+	autoDetectInterface := getBool(routing, "autoDetectInterface", true)
+	dnsStrategy := getString(dnsCfg, "strategy", "prefer_ipv4")
 	return map[string]any{
-		"log":          map[string]any{"level": getString(getMap(cfg, "app"), "logLevel", "info"), "timestamp": true},
-		"dns":          map[string]any{"servers": []any{map[string]any{"tag": "dns-remote-default", "type": "https", "server": "cloudflare-dns.com", "path": "/dns-query", "detour": "proxy"}, map[string]any{"tag": "dns-bootstrap", "type": "udp", "server": getString(dnsCfg, "bootstrapServer", "1.1.1.1"), "server_port": 53}, map[string]any{"tag": "dns-direct", "type": "local"}}, "rules": []any{map[string]any{"clash_mode": "Direct", "server": "dns-direct"}, map[string]any{"server": "dns-remote-default"}}, "final": "dns-remote-default", "strategy": getString(dnsCfg, "strategy", "prefer_ipv4")},
+		"log": map[string]any{"level": getString(getMap(cfg, "app"), "logLevel", "info"), "timestamp": true},
+		"dns": map[string]any{
+			"servers": []any{
+				remoteDNS,
+				map[string]any{"tag": "dns-bootstrap", "type": "udp", "server": getString(dnsCfg, "bootstrapServer", "1.1.1.1"), "server_port": 53},
+				map[string]any{"tag": "dns-direct", "type": "local"},
+			},
+			"rules": []any{
+				map[string]any{"clash_mode": "Direct", "server": "dns-direct"},
+				map[string]any{"server": "dns-remote-default"},
+			},
+			"final":    "dns-remote-default",
+			"strategy": dnsStrategy,
+		},
 		"inbounds":     inbounds,
 		"outbounds":    outbounds,
-		"route":        map[string]any{"auto_detect_interface": true, "final": getString(routing, "routeFinal", "proxy"), "default_domain_resolver": map[string]any{"server": "dns-bootstrap", "strategy": getString(dnsCfg, "strategy", "prefer_ipv4")}, "rules": routeRules},
+		"route":        map[string]any{"auto_detect_interface": autoDetectInterface, "final": getString(routing, "routeFinal", "proxy"), "default_domain_resolver": map[string]any{"server": "dns-bootstrap", "strategy": dnsStrategy}, "rules": routeRules},
 		"experimental": map[string]any{"cache_file": map[string]any{"enabled": true, "path": "cache.db", "store_rdrc": true, "store_fakeip": true}, "clash_api": map[string]any{"external_controller": "127.0.0.1:19090", "external_ui": "", "secret": ""}},
 	}
+}
+
+func buildRemoteDNSServer(rawURL string) map[string]any {
+	server := "cloudflare-dns.com"
+	reqPath := "/dns-query"
+	serverPort := 0
+	if trimmed := strings.TrimSpace(rawURL); trimmed != "" {
+		if u, err := url.Parse(trimmed); err == nil && u.Hostname() != "" {
+			server = u.Hostname()
+			if u.Path != "" {
+				reqPath = u.Path
+			}
+			if portStr := u.Port(); portStr != "" {
+				if p, err := strconv.Atoi(portStr); err == nil && p > 0 && p <= 65535 && p != 443 {
+					serverPort = p
+				}
+			}
+		}
+	}
+	entry := map[string]any{
+		"tag":    "dns-remote-default",
+		"type":   "https",
+		"server": server,
+		"path":   reqPath,
+		"detour": "proxy",
+	}
+	if serverPort > 0 {
+		entry["server_port"] = serverPort
+	}
+	return entry
 }
