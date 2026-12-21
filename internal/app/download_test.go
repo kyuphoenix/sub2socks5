@@ -82,3 +82,20 @@ func TestDownloadProgressLimiterThrottlesSmallChunks(t *testing.T) {
 		t.Fatal("forced final update should always report new progress")
 	}
 }
+
+func TestSafeExtractPathBlocksTraversal(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := safeExtractPath(dir, "../escape.txt"); err == nil {
+		t.Fatal("expected traversal path to be rejected")
+	}
+	if _, err := safeExtractPath(dir, "sub/../../escape.txt"); err == nil {
+		t.Fatal("expected nested traversal path to be rejected")
+	}
+	got, err := safeExtractPath(dir, "sing-box-1.0/sing-box.exe")
+	if err != nil {
+		t.Fatalf("expected valid path to succeed, got %v", err)
+	}
+	if !strings.HasSuffix(got, filepath.Join("sing-box-1.0", "sing-box.exe")) {
+		t.Fatalf("unexpected extracted path: %s", got)
+	}
+}

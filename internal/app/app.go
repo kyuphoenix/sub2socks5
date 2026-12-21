@@ -1,21 +1,14 @@
 package app
 
 import (
-	"archive/tar"
-	"archive/zip"
-	"bufio"
 	"bytes"
-	"compress/gzip"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
-	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
 	"path"
@@ -790,7 +783,7 @@ func (a *App) handleAppUpdateCheck(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var rel map[string]any
-	if err := json.NewDecoder(resp.Body).Decode(&rel); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&rel); err != nil {
 		fail(w, http.StatusInternalServerError, "解析 Release 数据失败: "+err.Error())
 		return
 	}
@@ -873,14 +866,16 @@ func (a *App) handleConfig(w http.ResponseWriter, r *http.Request) {
 	case http.MethodGet:
 		ver := a.resolveAppVersion()
 		displayVer := formatDisplayVersion(ver)
+		kernel := a.kernelStatus()
+		arch := a.activePlatform()
 		a.mu.RLock()
 		payload, err := json.Marshal(map[string]any{
 			"config":             a.cfg,
 			"subscription":       a.subState,
 			"availableOutbounds": collectOutbounds(a.cfg, a.subState),
 			"runtime":            a.runtimeInfo,
-			"kernel":             a.kernelStatus(),
-			"architecture":       detectPlatform(),
+			"kernel":             kernel,
+			"architecture":       arch,
 			"plannedKernel":      a.plannedKernel,
 			"releaseList":        a.releaseList,
 			"download":           a.downloadState,
@@ -902,9 +897,17 @@ func (a *App) handleConfig(w http.ResponseWriter, r *http.Request) {
 		skipRuntimeRestart := strings.TrimSpace(r.Header.Get("x-skip-runtime-restart")) == "1"
 		a.mu.Lock()
 		a.cfg, _ = normalizeAppConfig(body)
-		_ = writeJSON(filepath.Join(a.dataDir, "app-config.json"), a.cfg)
+		if err := writeJSON(filepath.Join(a.dataDir, "app-config.json"), a.cfg); err != nil {
+			a.mu.Unlock()
+			fail(w, http.StatusInternalServerError, "保存配置失败: "+err.Error())
+			return
+		}
 		generated := buildSingBoxConfig(a.cfg, a.subState)
-		_ = writeJSON(filepath.Join(a.runtimeDir, "sing-box.json"), generated)
+		if err := writeJSON(filepath.Join(a.runtimeDir, "sing-box.json"), generated); err != nil {
+			a.mu.Unlock()
+			fail(w, http.StatusInternalServerError, "写入运行配置失败: "+err.Error())
+			return
+		}
 		wasRunning := a.proc != nil && a.proc.Process != nil
 		if wasRunning && !skipRuntimeRestart {
 			if err := a.startRuntimeLocked(); err != nil {
@@ -979,7 +982,17 @@ func (a *App) handleNodes(w http.ResponseWriter, r *http.Request) {
 		nr["disabledSubscriptionTags"] = getSlice(body, "disabledSubscriptionTags")
 		a.cfg["nodeRegistry"] = nr
 		a.cfg, _ = normalizeAppConfig(a.cfg)
-		_ = writeJSON(filepath.Join(a.dataDir, "app-config.json"), a.cfg)
+		if err := writeJSON(filepath.Join(a.dataDir, "app-config.json"), a.cfg); err != nil {
+			a.mu.Unlock()
+			fail(w, http.StatusInternalServerError, "保存节点配置失败: "+err.Error())
+			return
+		}
+		generated := buildSingBoxConfig(a.cfg, a.subState)
+		if err := writeJSON(filepath.Join(a.runtimeDir, "sing-box.json"), generated); err != nil {
+			a.mu.Unlock()
+			fail(w, http.StatusInternalServerError, "写入运行配置失败: "+err.Error())
+			return
+		}
 		if a.proc != nil && a.proc.Process != nil {
 			if err := a.startRuntimeLocked(); err != nil {
 				a.appendRuntimeLog("apply node config failed: " + err.Error())
@@ -1070,8 +1083,11 @@ func (a *App) handleNodesCheck(w http.ResponseWriter, r *http.Request) {
 	}
 	results := map[string]any{}
 	for _, tag := range tags {
+		if r.Context().Err() != nil {
+			break
+		}
 		delay, usedURL, err := firstSuccessfulProxyDelay(testURLs, func(testURL string) (int, error) {
-			return measureProxyDelay(tag, testURL, timeout)
+			return measureProxyDelayWithContext(r.Context(), tag, testURL, timeout)
 		})
 		if err != nil {
 			results[tag] = map[string]any{"ok": false, "text": "失败", "error": err.Error(), "checkedAt": time.Now().Format(time.RFC3339), "checkedTag": tag, "source": "manual"}
@@ -1129,7 +1145,13 @@ func (a *App) handleNextPort(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "Invalid start port")
 		return
 	}
-	p := findPort(host, start)
+	excluded := map[int]bool{}
+	for _, v := range getSlice(body, "exclude") {
+		if ep := int(toFloat(v)); ep > 0 {
+			excluded[ep] = true
+		}
+	}
+	p := findPortExcluding(host, start, excluded)
 	ok(w, map[string]any{"host": host, "port": p})
 }
 
@@ -1376,17 +1398,48 @@ func (a *App) handleKernelArch(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet, http.MethodPost:
 		arch := detectPlatform()
-		_ = writeJSON(filepath.Join(a.dataDir, "architecture-info.json"), arch)
 		if r.Method == http.MethodPost {
-			if latest, err := getLatestRelease(arch); err == nil {
-				a.mu.Lock()
-				a.plannedKernel = latest
-				_ = writeJSON(filepath.Join(a.dataDir, "planned-kernel-info.json"), latest)
-				a.mu.Unlock()
+			var body map[string]any
+			if err := decodeJSON(r.Body, &body); err != nil {
+				failDecodeJSON(w, err)
+				return
+			}
+			if suffix := strings.TrimSpace(mustStr(body["assetSuffix"])); suffix != "" {
+				selected, err := resolvePlatformFromSuffix(suffix)
+				if err != nil {
+					fail(w, http.StatusBadRequest, err.Error())
+					return
+				}
+				arch = selected
 			}
 		}
+		prevSuffix := mustStr(a.activePlatform()["assetSuffix"])
+		if err := writeJSON(filepath.Join(a.dataDir, "architecture-info.json"), arch); err != nil {
+			fail(w, http.StatusInternalServerError, "保存架构信息失败: "+err.Error())
+			return
+		}
+		archChanged := prevSuffix != "" && prevSuffix != mustStr(arch["assetSuffix"])
+		if r.Method == http.MethodPost {
+			if archChanged {
+				a.mu.Lock()
+				a.releaseList = []any{}
+				a.mu.Unlock()
+				_ = writeJSON(filepath.Join(a.dataDir, "release-list.json"), []any{})
+			}
+			if latest, err := getLatestReleaseWithContext(r.Context(), arch); err == nil {
+				a.mu.Lock()
+				a.plannedKernel = latest
+				err = writeJSON(filepath.Join(a.dataDir, "planned-kernel-info.json"), latest)
+				a.mu.Unlock()
+				if err != nil {
+					fail(w, http.StatusInternalServerError, "保存计划内核信息失败: "+err.Error())
+					return
+				}
+			}
+		}
+		kernel := a.kernelStatus()
 		a.mu.RLock()
-		payload, err := json.Marshal(map[string]any{"architecture": arch, "stored": true, "plannedKernel": a.plannedKernel, "kernel": a.kernelStatus()})
+		payload, err := json.Marshal(map[string]any{"architecture": arch, "stored": true, "plannedKernel": a.plannedKernel, "kernel": kernel})
 		a.mu.RUnlock()
 		if err != nil {
 			fail(w, http.StatusInternalServerError, err.Error())
@@ -1423,7 +1476,7 @@ func (a *App) handleKernelReleases(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.mu.RUnlock()
-	releases, err := listReleases(detectPlatform())
+	releases, err := listReleasesWithContext(r.Context(), a.activePlatform())
 	if err != nil {
 		a.mu.RLock()
 		payload, marshalErr := json.Marshal(a.releaseList)
@@ -1447,7 +1500,7 @@ func (a *App) handleKernelReleasesUpdate(w http.ResponseWriter, r *http.Request)
 		methodNotAllowed(w, "POST")
 		return
 	}
-	releases, err := listReleases(detectPlatform())
+	releases, err := listReleasesWithContext(r.Context(), a.activePlatform())
 	if err != nil {
 		fail(w, http.StatusInternalServerError, err.Error())
 		return
@@ -1536,9 +1589,10 @@ func (a *App) handleKernelDownload(w http.ResponseWriter, r *http.Request) {
 			fail(w, http.StatusInternalServerError, err.Error())
 			return
 		}
+		kernel := a.kernelStatus()
 		a.mu.Lock()
 		a.downloadState = map[string]any{"active": false, "steps": []any{map[string]any{"stage": "done", "message": "Kernel installation completed"}}, "progress": map[string]any{"percent": 100, "stage": "done", "message": "Kernel installation completed"}, "updatedAt": time.Now().Format(time.RFC3339)}
-		payload, marshalErr := json.Marshal(map[string]any{"result": result, "kernel": a.kernelStatus(), "download": a.downloadState})
+		payload, marshalErr := json.Marshal(map[string]any{"result": result, "kernel": kernel, "download": a.downloadState})
 		a.mu.Unlock()
 		if marshalErr != nil {
 			fail(w, http.StatusInternalServerError, marshalErr.Error())
@@ -1572,7 +1626,8 @@ func (a *App) handleStatic(w http.ResponseWriter, r *http.Request) {
 		b, err = fs.ReadFile(a.staticFS, clean)
 	} else {
 		full := filepath.Join(a.publicDir, filepath.FromSlash(clean))
-		if !strings.HasPrefix(full, a.publicDir) {
+		rel, relErr := filepath.Rel(a.publicDir, full)
+		if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			http.Error(w, "Forbidden", 403)
 			return
 		}
@@ -1695,259 +1750,6 @@ func resolveManagedPath(rootDir, p string) string {
 	return filepath.Join(rootDir, filepath.FromSlash(p))
 }
 
-func buildProxyDelayEndpoint(baseURL, tag, testURL string, timeoutMs int) string {
-	return fmt.Sprintf("%s/proxies/%s/delay?url=%s&timeout=%d", strings.TrimRight(baseURL, "/"), url.PathEscape(tag), url.QueryEscape(testURL), timeoutMs)
-}
-
-func measureProxyDelay(tag, testURL string, timeoutMs int) (int, error) {
-	endpoint := buildProxyDelayEndpoint(clashAPIBaseURL, tag, testURL, timeoutMs)
-	client := &http.Client{Timeout: time.Duration(timeoutMs+1500) * time.Millisecond}
-	resp, err := client.Get(endpoint)
-	if err != nil {
-		msg := strings.ToLower(err.Error())
-		switch {
-		case strings.Contains(msg, "connection refused"):
-			return 0, fmt.Errorf("延迟测试控制接口未就绪（connection refused），请先确认 sing-box 已正常启动")
-		case strings.Contains(msg, "timeout"):
-			return 0, fmt.Errorf("延迟测试控制接口请求超时，请稍后重试")
-		default:
-			return 0, fmt.Errorf("延迟测试控制接口未就绪，请先确认 sing-box 已正常启动")
-		}
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		text := strings.TrimSpace(string(body))
-		if text != "" {
-			return 0, fmt.Errorf("HTTP %d: %s", resp.StatusCode, text)
-		}
-		return 0, fmt.Errorf("HTTP %d", resp.StatusCode)
-	}
-	var data map[string]any
-	if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
-		return 0, err
-	}
-	delay := int(toFloat(data["delay"]))
-	if delay < 0 {
-		return 0, fmt.Errorf("No delay data")
-	}
-	return delay, nil
-}
-
-func waitForProxyDelayController(ctx context.Context, retryInterval time.Duration, probe func(context.Context) error) error {
-	if retryInterval <= 0 {
-		retryInterval = 100 * time.Millisecond
-	}
-	var lastErr error
-	for {
-		if err := probe(ctx); err == nil {
-			return nil
-		} else {
-			lastErr = err
-		}
-
-		timer := time.NewTimer(retryInterval)
-		select {
-		case <-ctx.Done():
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
-				}
-			}
-			if lastErr != nil {
-				return fmt.Errorf("延迟测试控制接口启动超时: %w", lastErr)
-			}
-			return fmt.Errorf("延迟测试控制接口启动超时: %w", ctx.Err())
-		case <-timer.C:
-		}
-	}
-}
-
-func probeProxyDelayController(ctx context.Context) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, clashAPIBaseURL+"/version", nil)
-	if err != nil {
-		return err
-	}
-	client := &http.Client{Timeout: time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= http.StatusBadRequest {
-		return fmt.Errorf("HTTP %d", resp.StatusCode)
-	}
-	return nil
-}
-
-func fetchClashProxyDelayResults(ctx context.Context) (map[string]any, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, clashAPIBaseURL+"/proxies", nil)
-	if err != nil {
-		return nil, err
-	}
-	client := &http.Client{Timeout: runtimeDelaySnapshotTimeout}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= http.StatusBadRequest {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		return nil, fmt.Errorf("clash api proxies: HTTP %d %s", resp.StatusCode, strings.TrimSpace(string(body)))
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxClashProxyResponseBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(body)) > maxClashProxyResponseBytes {
-		return nil, fmt.Errorf("clash api proxies response exceeds %d bytes", maxClashProxyResponseBytes)
-	}
-	var payload map[string]any
-	if err := json.Unmarshal(body, &payload); err != nil {
-		return nil, err
-	}
-	return parseClashProxyDelayResults(payload), nil
-}
-
-func parseClashProxyDelayResults(payload map[string]any) map[string]any {
-	results := map[string]any{}
-	for tag, rawProxy := range getMap(payload, "proxies") {
-		proxy, ok := rawProxy.(map[string]any)
-		if !ok {
-			continue
-		}
-		history := getSlice(proxy, "history")
-		if len(history) == 0 {
-			continue
-		}
-		latest, ok := history[len(history)-1].(map[string]any)
-		if !ok {
-			continue
-		}
-		delay := int(toFloat(latest["delay"]))
-		result := map[string]any{
-			"ok":         delay > 0,
-			"delay":      delay,
-			"checkedAt":  mustStr(latest["time"]),
-			"checkedTag": tag,
-			"source":     "runtime",
-		}
-		if delay > 0 {
-			result["text"] = fmt.Sprintf("%d ms", delay)
-		} else {
-			result["text"] = "失败"
-			result["error"] = "sing-box 自动延迟测试失败"
-		}
-		results[tag] = result
-	}
-	return results
-}
-
-func (a *App) mergeNodeDelayResults(results map[string]any) map[string]any {
-	incoming := cloneMap(nonNilMap(results))
-	a.mu.Lock()
-	if a.nodeDelayResults == nil {
-		a.nodeDelayResults = map[string]any{}
-	}
-	allowedTags := a.currentNodeDelayTagsLocked()
-	for tag := range a.nodeDelayResults {
-		if !allowedTags[tag] {
-			delete(a.nodeDelayResults, tag)
-		}
-	}
-	for tag, result := range incoming {
-		if !allowedTags[tag] {
-			continue
-		}
-		if existing, exists := a.nodeDelayResults[tag]; exists && !shouldReplaceNodeDelayResult(existing, result) {
-			continue
-		}
-		a.nodeDelayResults[tag] = result
-	}
-	snapshot := cloneMap(a.nodeDelayResults)
-	a.mu.Unlock()
-	return snapshot
-}
-
-func (a *App) currentNodeDelayTagsLocked() map[string]bool {
-	tags := map[string]bool{}
-	for _, item := range collectOutbounds(a.cfg, a.subState) {
-		outbound, ok := item.(map[string]any)
-		if !ok || mustStr(outbound["source"]) == "builtin" {
-			continue
-		}
-		if tag := strings.TrimSpace(mustStr(outbound["tag"])); tag != "" {
-			tags[tag] = true
-		}
-	}
-	return tags
-}
-
-func shouldReplaceNodeDelayResult(existing, incoming any) bool {
-	existingMap, existingOK := existing.(map[string]any)
-	incomingMap, incomingOK := incoming.(map[string]any)
-	if !incomingOK {
-		return true
-	}
-	incomingTime, incomingTimeOK := parseNodeDelayCheckedAt(mustStr(incomingMap["checkedAt"]))
-	if !existingOK {
-		return true
-	}
-	existingTime, existingTimeOK := parseNodeDelayCheckedAt(mustStr(existingMap["checkedAt"]))
-	switch {
-	case incomingTimeOK && existingTimeOK:
-		return !incomingTime.Before(existingTime)
-	case incomingTimeOK:
-		return true
-	case existingTimeOK:
-		return false
-	default:
-		return true
-	}
-}
-
-func parseNodeDelayCheckedAt(value string) (time.Time, bool) {
-	parsed, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(value))
-	return parsed, err == nil
-}
-
-func nonNilMap(value map[string]any) map[string]any {
-	if value == nil {
-		return map[string]any{}
-	}
-	return value
-}
-
-var defaultProxyDelayURLs = []string{
-	"https://www.gstatic.com/generate_204",
-	"https://www.google.com/generate_204",
-	"https://cp.cloudflare.com/generate_204",
-}
-
-func proxyDelayCandidateURLs(requestedURL string) []string {
-	requestedURL = strings.TrimSpace(requestedURL)
-	if requestedURL != "" {
-		return []string{requestedURL}
-	}
-	return append([]string(nil), defaultProxyDelayURLs...)
-}
-
-func firstSuccessfulProxyDelay(testURLs []string, measure func(testURL string) (int, error)) (int, string, error) {
-	errorsByURL := make([]string, 0, len(testURLs))
-	for _, testURL := range testURLs {
-		delay, err := measure(testURL)
-		if err == nil {
-			return delay, testURL, nil
-		}
-		errorsByURL = append(errorsByURL, fmt.Sprintf("%s: %v", testURL, err))
-	}
-	if len(errorsByURL) == 0 {
-		return 0, "", fmt.Errorf("没有可用的延迟测试地址")
-	}
-	return 0, "", fmt.Errorf("所有延迟测试地址均失败：%s", strings.Join(errorsByURL, "; "))
-}
-
 func (a *App) handleNodesEgress(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		methodNotAllowed(w, "POST")
@@ -1985,11 +1787,22 @@ func (a *App) handleNodesEgress(w http.ResponseWriter, r *http.Request) {
 
 	results := map[string]any{}
 	for _, tag := range tags {
-		if err := clashSelectProxy("proxy", tag, timeout); err != nil {
+		if r.Context().Err() != nil {
+			break
+		}
+		if err := clashSelectProxyWithContext(r.Context(), "proxy", tag, timeout); err != nil {
 			results[tag] = map[string]any{"ok": false, "error": err.Error()}
 			continue
 		}
-		time.Sleep(120 * time.Millisecond)
+		timer := time.NewTimer(120 * time.Millisecond)
+		select {
+		case <-r.Context().Done():
+			timer.Stop()
+		case <-timer.C:
+		}
+		if r.Context().Err() != nil {
+			break
+		}
 		ip, ipErr := fetchIPViaSocks(host, port, "", timeout)
 		if ipErr != nil {
 			results[tag] = map[string]any{"ok": false, "error": ipErr.Error()}
@@ -1998,677 +1811,6 @@ func (a *App) handleNodesEgress(w http.ResponseWriter, r *http.Request) {
 		results[tag] = map[string]any{"ok": true, "egressIP": ip}
 	}
 	ok(w, map[string]any{"ok": true, "results": results})
-}
-
-func pickProxySocksPort(cfg map[string]any) (string, int, error) {
-	host := "127.0.0.1"
-	port := 0
-	for _, item := range getSlice(cfg, "ports") {
-		m, ok := item.(map[string]any)
-		if !ok {
-			continue
-		}
-		if mustStr(m["target"]) != "proxy" {
-			continue
-		}
-		if h := strings.TrimSpace(mustStr(m["listen"])); h != "" {
-			host = h
-		}
-		p := int(toFloat(m["port"]))
-		if p > 0 {
-			port = p
-			break
-		}
-	}
-	if port <= 0 {
-		return "", 0, fmt.Errorf("no socks5 service targeting proxy found")
-	}
-	return host, port, nil
-}
-
-func clashSelectProxy(groupTag, selectedTag string, timeoutMs int) error {
-	endpoint := fmt.Sprintf("%s/proxies/%s", clashAPIBaseURL, url.PathEscape(groupTag))
-	payload, _ := json.Marshal(map[string]any{"name": selectedTag})
-	req, _ := http.NewRequest(http.MethodPut, endpoint, bytes.NewReader(payload))
-	req.Header.Set("content-type", "application/json")
-	client := &http.Client{Timeout: time.Duration(timeoutMs+1500) * time.Millisecond}
-	resp, err := client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		return fmt.Errorf("selector update failed: HTTP %d %s", resp.StatusCode, strings.TrimSpace(string(body)))
-	}
-	return nil
-}
-
-func fetchIPViaSocks(socksHost string, socksPort int, source string, timeoutMs int, auth ...string) (string, error) {
-	var username, password string
-	if len(auth) > 0 {
-		username = auth[0]
-	}
-	if len(auth) > 1 {
-		password = auth[1]
-	}
-	targets := []struct {
-		id   string
-		host string
-		path string
-	}{
-		{id: "api.ipify.org", host: "api.ipify.org", path: "/?format=text"},
-		{id: "ipv4.icanhazip.com", host: "ipv4.icanhazip.com", path: "/"},
-		{id: "ifconfig.me", host: "ifconfig.me", path: "/ip"},
-		{id: "ip.sb", host: "api.ip.sb", path: "/ip"},
-	}
-	if source != "" {
-		filtered := targets[:0]
-		for _, t := range targets {
-			if strings.EqualFold(t.id, source) || strings.Contains(t.host, source) {
-				filtered = append(filtered, t)
-			}
-		}
-		targets = filtered
-		if len(targets) == 0 {
-			return "", fmt.Errorf("unknown source %q", source)
-		}
-	}
-
-	var lastErr error
-	for _, target := range targets {
-		ip, err := fetchIPViaSocksTarget(socksHost, socksPort, timeoutMs, target.host, target.path, username, password)
-		if err == nil && strings.TrimSpace(ip) != "" {
-			return strings.TrimSpace(ip), nil
-		}
-		lastErr = err
-	}
-	if lastErr != nil {
-		return "", lastErr
-	}
-	return "", fmt.Errorf("no egress ip endpoint available")
-}
-
-func fetchIPViaSocksTarget(socksHost string, socksPort int, timeoutMs int, domain string, reqPath string, username, password string) (string, error) {
-	address := net.JoinHostPort(socksHost, strconv.Itoa(socksPort))
-	conn, err := net.DialTimeout("tcp", address, time.Duration(timeoutMs)*time.Millisecond)
-	if err != nil {
-		return "", err
-	}
-	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(time.Duration(timeoutMs+1500) * time.Millisecond))
-
-	if username != "" || password != "" {
-		if _, err := conn.Write([]byte{0x05, 0x02, 0x00, 0x02}); err != nil {
-			return "", err
-		}
-	} else {
-		if _, err := conn.Write([]byte{0x05, 0x01, 0x00}); err != nil {
-			return "", err
-		}
-	}
-	hello := make([]byte, 2)
-	if _, err := io.ReadFull(conn, hello); err != nil {
-		return "", err
-	}
-	if hello[0] != 0x05 || hello[1] == 0xff {
-		return "", fmt.Errorf("socks handshake failed")
-	}
-
-	if hello[1] == 0x02 {
-		uLen := len(username)
-		pLen := len(password)
-		if uLen > 255 || pLen > 255 {
-			return "", fmt.Errorf("username or password exceeds 255 bytes")
-		}
-		authReq := make([]byte, 0, 3+uLen+pLen)
-		authReq = append(authReq, 0x01, byte(uLen))
-		authReq = append(authReq, []byte(username)...)
-		authReq = append(authReq, byte(pLen))
-		authReq = append(authReq, []byte(password)...)
-		if _, err := conn.Write(authReq); err != nil {
-			return "", err
-		}
-		authResp := make([]byte, 2)
-		if _, err := io.ReadFull(conn, authResp); err != nil {
-			return "", err
-		}
-		if authResp[1] != 0x00 {
-			return "", fmt.Errorf("socks authentication failed")
-		}
-	}
-
-	domainBytes := []byte(domain)
-	request := make([]byte, 0, 7+len(domainBytes))
-	request = append(request, 0x05, 0x01, 0x00, 0x03, byte(len(domainBytes)))
-	request = append(request, domainBytes...)
-	request = append(request, 0x00, 0x50)
-	if _, err := conn.Write(request); err != nil {
-		return "", err
-	}
-
-	head := make([]byte, 4)
-	if _, err := io.ReadFull(conn, head); err != nil {
-		return "", err
-	}
-	if head[1] != 0x00 {
-		return "", fmt.Errorf("socks connect failed: %d", int(head[1]))
-	}
-	switch head[3] {
-	case 0x01:
-		skip := make([]byte, 6)
-		if _, err := io.ReadFull(conn, skip); err != nil {
-			return "", err
-		}
-	case 0x03:
-		length := make([]byte, 1)
-		if _, err := io.ReadFull(conn, length); err != nil {
-			return "", err
-		}
-		skip := make([]byte, int(length[0])+2)
-		if _, err := io.ReadFull(conn, skip); err != nil {
-			return "", err
-		}
-	case 0x04:
-		skip := make([]byte, 18)
-		if _, err := io.ReadFull(conn, skip); err != nil {
-			return "", err
-		}
-	default:
-		return "", fmt.Errorf("unknown atyp: %d", int(head[3]))
-	}
-
-	rawReq := fmt.Sprintf("GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: sub2socks5-go/0.1.0\r\nConnection: close\r\n\r\n", reqPath, domain)
-	if _, err := conn.Write([]byte(rawReq)); err != nil {
-		return "", err
-	}
-	responseBytes, err := io.ReadAll(conn)
-	if err != nil {
-		return "", err
-	}
-	text := string(responseBytes)
-	if idx := strings.Index(text, "\r\n\r\n"); idx >= 0 {
-		text = text[idx+4:]
-	}
-	ip := strings.TrimSpace(strings.Split(text, "\n")[0])
-	if net.ParseIP(ip) == nil {
-		return "", fmt.Errorf("invalid egress ip response: %q", ip)
-	}
-	return ip, nil
-}
-
-func fetchIPViaHTTP(proxyHost string, proxyPort int, source string, timeoutMs int, auth ...string) (string, error) {
-	var username, password string
-	if len(auth) > 0 {
-		username = auth[0]
-	}
-	if len(auth) > 1 {
-		password = auth[1]
-	}
-	targets := []struct {
-		id   string
-		host string
-		path string
-	}{
-		{id: "api.ipify.org", host: "api.ipify.org", path: "/?format=text"},
-		{id: "ipv4.icanhazip.com", host: "ipv4.icanhazip.com", path: "/"},
-		{id: "ifconfig.me", host: "ifconfig.me", path: "/ip"},
-		{id: "ip.sb", host: "api.ip.sb", path: "/ip"},
-	}
-	if source != "" {
-		filtered := targets[:0]
-		for _, t := range targets {
-			if strings.EqualFold(t.id, source) || strings.Contains(t.host, source) {
-				filtered = append(filtered, t)
-			}
-		}
-		targets = filtered
-		if len(targets) == 0 {
-			return "", fmt.Errorf("unknown source %q", source)
-		}
-	}
-
-	var lastErr error
-	for _, target := range targets {
-		ip, err := fetchIPViaHTTPTarget(proxyHost, proxyPort, timeoutMs, target.host, target.path, username, password)
-		if err == nil && strings.TrimSpace(ip) != "" {
-			return strings.TrimSpace(ip), nil
-		}
-		lastErr = err
-	}
-	if lastErr != nil {
-		return "", lastErr
-	}
-	return "", fmt.Errorf("no egress ip endpoint available")
-}
-
-func fetchIPViaHTTPTarget(proxyHost string, proxyPort int, timeoutMs int, domain string, reqPath string, username, password string) (string, error) {
-	address := net.JoinHostPort(proxyHost, strconv.Itoa(proxyPort))
-	conn, err := net.DialTimeout("tcp", address, time.Duration(timeoutMs)*time.Millisecond)
-	if err != nil {
-		return "", err
-	}
-	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(time.Duration(timeoutMs+1500) * time.Millisecond))
-
-	targetURL := fmt.Sprintf("http://%s%s", domain, reqPath)
-	reqStr := fmt.Sprintf("GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: sub2socks5-go/0.1.0\r\nConnection: close\r\n", targetURL, domain)
-	if username != "" || password != "" {
-		creds := base64.StdEncoding.EncodeToString([]byte(fmt.Sprintf("%s:%s", username, password)))
-		reqStr += fmt.Sprintf("Proxy-Authorization: Basic %s\r\n", creds)
-	}
-	reqStr += "\r\n"
-
-	if _, err := conn.Write([]byte(reqStr)); err != nil {
-		return "", err
-	}
-
-	resp, err := http.ReadResponse(bufio.NewReader(io.LimitReader(conn, 64*1024)), nil)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode == http.StatusProxyAuthRequired {
-		return "", fmt.Errorf("proxy authentication failed (HTTP 407)")
-	}
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("proxy returned status %d", resp.StatusCode)
-	}
-
-	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, 1024))
-	if err != nil {
-		return "", err
-	}
-	ip := strings.TrimSpace(strings.Split(string(bodyBytes), "\n")[0])
-	if net.ParseIP(ip) == nil {
-		return "", fmt.Errorf("invalid egress ip response: %q", ip)
-	}
-	return ip, nil
-}
-
-func listReleases(platform map[string]any) ([]any, error) {
-	req, _ := newGitHubRequest(http.MethodGet, "https://api.github.com/repos/SagerNet/sing-box/releases?per_page=20")
-	resp, err := (&http.Client{Timeout: 25 * time.Second}).Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		return nil, fmt.Errorf("Failed to fetch sing-box releases: HTTP %d", resp.StatusCode)
-	}
-	var raw []map[string]any
-	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
-		return nil, err
-	}
-	out := []any{}
-	suffix := mustStr(platform["assetSuffix"])
-	for _, rel := range raw {
-		assets, _ := rel["assets"].([]any)
-		asset := pickAsset(assets, suffix)
-		if asset == nil {
-			continue
-		}
-		out = append(out, map[string]any{
-			"version":     mustStr(rel["tag_name"]),
-			"publishedAt": mustStr(rel["published_at"]),
-			"assetName":   mustStr(asset["name"]),
-			"downloadUrl": mustStr(asset["browser_download_url"]),
-			"size":        int(toFloat(asset["size"])),
-			"platform":    platform,
-		})
-	}
-	return out, nil
-}
-
-func getLatestRelease(platform map[string]any) (map[string]any, error) {
-	req, _ := newGitHubRequest(http.MethodGet, "https://api.github.com/repos/SagerNet/sing-box/releases/latest")
-	resp, err := (&http.Client{Timeout: 25 * time.Second}).Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		return nil, fmt.Errorf("Failed to fetch sing-box latest release: HTTP %d", resp.StatusCode)
-	}
-	var rel map[string]any
-	if err := json.NewDecoder(resp.Body).Decode(&rel); err != nil {
-		return nil, err
-	}
-	assets, _ := rel["assets"].([]any)
-	suffix := mustStr(platform["assetSuffix"])
-	asset := pickAsset(assets, suffix)
-	if asset == nil {
-		return nil, fmt.Errorf("No asset found for %s", suffix)
-	}
-	return map[string]any{
-		"version":     mustStr(rel["tag_name"]),
-		"publishedAt": mustStr(rel["published_at"]),
-		"assetName":   mustStr(asset["name"]),
-		"downloadUrl": mustStr(asset["browser_download_url"]),
-		"size":        int(toFloat(asset["size"])),
-		"platform":    platform,
-	}, nil
-}
-
-func newGitHubRequest(method, rawURL string) (*http.Request, error) {
-	req, err := http.NewRequest(method, rawURL, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("user-agent", "sub2socks5-go/0.1.0")
-	req.Header.Set("accept", "application/vnd.github+json")
-	if token := strings.TrimSpace(os.Getenv("GITHUB_TOKEN")); token != "" {
-		req.Header.Set("authorization", "Bearer "+token)
-	}
-	return req, nil
-}
-
-func pickAsset(assets []any, suffix string) map[string]any {
-	for _, a := range assets {
-		m, ok := a.(map[string]any)
-		if !ok {
-			continue
-		}
-		name := strings.ToLower(mustStr(m["name"]))
-		if strings.Contains(name, strings.ToLower(suffix)) && (strings.HasSuffix(name, ".zip") || strings.HasSuffix(name, ".tar.gz")) && !strings.Contains(name, "lite") {
-			if strings.Contains(name, "legacy") || strings.Contains(name, "windows-7") {
-				continue
-			}
-			return m
-		}
-	}
-	for _, a := range assets {
-		m, ok := a.(map[string]any)
-		if !ok {
-			continue
-		}
-		name := strings.ToLower(mustStr(m["name"]))
-		if strings.Contains(name, strings.ToLower(suffix)) && (strings.HasSuffix(name, ".zip") || strings.HasSuffix(name, ".tar.gz")) {
-			return m
-		}
-	}
-	return nil
-}
-
-func newKernelDownloadClient() *http.Client {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.DialContext = (&net.Dialer{
-		Timeout:   15 * time.Second,
-		KeepAlive: 30 * time.Second,
-	}).DialContext
-	transport.TLSHandshakeTimeout = 15 * time.Second
-	transport.ResponseHeaderTimeout = 30 * time.Second
-	transport.ExpectContinueTimeout = time.Second
-	transport.IdleConnTimeout = 90 * time.Second
-	return &http.Client{
-		Transport: transport,
-		Timeout:   kernelDownloadTimeout,
-	}
-}
-
-type downloadProgressLimiter struct {
-	lastAt    time.Time
-	lastBytes int64
-}
-
-func (l *downloadProgressLimiter) shouldReport(now time.Time, downloaded int64, force bool) bool {
-	if downloaded <= l.lastBytes {
-		return false
-	}
-	if !force && downloaded-l.lastBytes < kernelDownloadProgressBytes && now.Sub(l.lastAt) < kernelDownloadProgressInterval {
-		return false
-	}
-	l.lastAt = now
-	l.lastBytes = downloaded
-	return true
-}
-
-func downloadKernelArchive(
-	ctx context.Context,
-	client *http.Client,
-	urlStr string,
-	archivePath string,
-	expectedSize int64,
-	maxBytes int64,
-	idleTimeout time.Duration,
-	onProgress func(downloaded, total int64),
-) (int64, error) {
-	if maxBytes <= 0 {
-		return 0, fmt.Errorf("kernel archive maximum size must be positive")
-	}
-	if idleTimeout <= 0 {
-		return 0, fmt.Errorf("kernel download idle timeout must be positive")
-	}
-
-	requestCtx, cancel := context.WithCancel(ctx)
-	activity := make(chan struct{}, 1)
-	idleTimedOut := make(chan struct{})
-	watchdogDone := make(chan struct{})
-	go func() {
-		defer close(watchdogDone)
-		timer := time.NewTimer(idleTimeout)
-		defer timer.Stop()
-		for {
-			select {
-			case <-activity:
-				if !timer.Stop() {
-					select {
-					case <-timer.C:
-					default:
-					}
-				}
-				timer.Reset(idleTimeout)
-			case <-timer.C:
-				close(idleTimedOut)
-				cancel()
-				return
-			case <-requestCtx.Done():
-				return
-			}
-		}
-	}()
-	defer func() {
-		cancel()
-		<-watchdogDone
-	}()
-	signalActivity := func() {
-		select {
-		case activity <- struct{}{}:
-		default:
-		}
-	}
-
-	req, err := http.NewRequestWithContext(requestCtx, http.MethodGet, urlStr, nil)
-	if err != nil {
-		return 0, err
-	}
-	req.Header.Set("user-agent", "sub2socks5-go/0.1.0")
-	resp, err := client.Do(req)
-	if err != nil {
-		select {
-		case <-idleTimedOut:
-			return 0, fmt.Errorf("kernel download stalled for %s", idleTimeout)
-		default:
-			return 0, err
-		}
-	}
-	defer resp.Body.Close()
-	signalActivity()
-	if resp.StatusCode >= http.StatusBadRequest {
-		return 0, fmt.Errorf("failed to download sing-box: HTTP %d", resp.StatusCode)
-	}
-
-	total := resp.ContentLength
-	if total <= 0 {
-		total = expectedSize
-	}
-	if total > maxBytes {
-		return 0, fmt.Errorf("kernel archive size %d exceeds maximum %d bytes", total, maxBytes)
-	}
-
-	f, err := os.Create(archivePath)
-	if err != nil {
-		return 0, err
-	}
-	defer func() { _ = f.Close() }()
-
-	buf := make([]byte, 64*1024)
-	var downloaded int64
-	limiter := downloadProgressLimiter{lastAt: time.Now()}
-	for {
-		n, readErr := resp.Body.Read(buf)
-		if n > 0 {
-			signalActivity()
-			if downloaded+int64(n) > maxBytes {
-				return downloaded, fmt.Errorf("kernel archive exceeds maximum %d bytes", maxBytes)
-			}
-			written, writeErr := f.Write(buf[:n])
-			if writeErr != nil {
-				return downloaded, writeErr
-			}
-			if written != n {
-				return downloaded, io.ErrShortWrite
-			}
-			downloaded += int64(n)
-			if onProgress != nil && limiter.shouldReport(time.Now(), downloaded, false) {
-				onProgress(downloaded, total)
-			}
-		}
-		if readErr == io.EOF {
-			break
-		}
-		if readErr != nil {
-			select {
-			case <-idleTimedOut:
-				return downloaded, fmt.Errorf("kernel download stalled for %s", idleTimeout)
-			default:
-				return downloaded, readErr
-			}
-		}
-	}
-	if onProgress != nil && limiter.shouldReport(time.Now(), downloaded, true) {
-		onProgress(downloaded, total)
-	}
-	if err := f.Close(); err != nil {
-		return downloaded, err
-	}
-	return downloaded, nil
-}
-
-func (a *App) downloadKernel(ctx context.Context, release map[string]any) (map[string]any, error) {
-	urlStr := mustStr(release["downloadUrl"])
-	assetName := mustStr(release["assetName"])
-	if urlStr == "" || assetName == "" {
-		return nil, fmt.Errorf("Missing release information for download")
-	}
-	tmpDir, err := os.MkdirTemp("", "sub2socks5-go-")
-	if err != nil {
-		return nil, err
-	}
-	defer os.RemoveAll(tmpDir)
-	archivePath := filepath.Join(tmpDir, assetName)
-	a.mu.Lock()
-	a.pushDownloadStepLocked("prepare", "Download workspace ready", map[string]any{"assetName": assetName})
-	a.mu.Unlock()
-	expectedSize := int64(toFloat(release["size"]))
-	downloadCtx, cancel := context.WithTimeout(ctx, kernelDownloadTimeout)
-	defer cancel()
-	_, err = downloadKernelArchive(
-		downloadCtx,
-		newKernelDownloadClient(),
-		urlStr,
-		archivePath,
-		expectedSize,
-		maxKernelArchiveBytes,
-		kernelDownloadIdleTimeout,
-		func(downloaded, total int64) {
-			percent := any(nil)
-			if total > 0 {
-				percent = float64(downloaded) / float64(total) * 100
-				if percent.(float64) > 100 {
-					percent = float64(100)
-				}
-			}
-			a.mu.Lock()
-			a.pushDownloadStepLocked("download", "Downloading kernel archive", map[string]any{
-				"downloadedBytes": downloaded,
-				"totalBytes":      total,
-				"percent":         percent,
-				"threads":         1,
-			})
-			a.mu.Unlock()
-		},
-	)
-	if err != nil {
-		return nil, err
-	}
-	extractDir := filepath.Join(tmpDir, "extract")
-	_ = os.MkdirAll(extractDir, 0o755)
-	a.mu.Lock()
-	a.pushDownloadStepLocked("extract", "Extracting kernel archive", map[string]any{"archivePath": archivePath})
-	a.mu.Unlock()
-	if strings.HasSuffix(strings.ToLower(assetName), ".zip") {
-		if err := extractZip(archivePath, extractDir); err != nil {
-			return nil, err
-		}
-	} else if strings.HasSuffix(strings.ToLower(assetName), ".tar.gz") {
-		if err := extractTarGz(archivePath, extractDir); err != nil {
-			return nil, err
-		}
-	} else {
-		return nil, fmt.Errorf("Unsupported archive format: %s", assetName)
-	}
-	exe := mustStr(getMap(release, "platform")["executableName"])
-	binSource, err := findBinaryFile(extractDir, exe)
-	if err != nil {
-		return nil, err
-	}
-	a.mu.Lock()
-	a.pushDownloadStepLocked("search", "Locating executable file", map[string]any{"executableName": exe})
-	a.mu.Unlock()
-	binTarget := filepath.Join(a.binDir, exe)
-	b, err := os.ReadFile(binSource)
-	if err != nil {
-		return nil, err
-	}
-	if err := os.WriteFile(binTarget, b, 0o755); err != nil {
-		return nil, err
-	}
-	a.mu.Lock()
-	a.pushDownloadStepLocked("install", "Installing kernel binary", map[string]any{"binaryTarget": binTarget})
-	a.mu.Unlock()
-	_ = writeJSON(filepath.Join(a.binDir, "sing-box-version.json"), release)
-	a.mu.Lock()
-	appCfg := getMap(a.cfg, "app")
-	appCfg["singBoxBinary"] = filepath.ToSlash(filepath.Join("internal", "bin", exe))
-	a.cfg["app"] = appCfg
-	_ = writeJSON(filepath.Join(a.dataDir, "app-config.json"), a.cfg)
-	a.mu.Unlock()
-	a.mu.Lock()
-	a.pushDownloadStepLocked("done", "Kernel installation completed", map[string]any{"binaryPath": filepath.ToSlash(filepath.Join("internal", "bin", exe))})
-	a.mu.Unlock()
-	return map[string]any{"ok": true, "binaryPath": filepath.ToSlash(filepath.Join("internal", "bin", exe)), "version": release["version"], "assetName": assetName}, nil
-}
-
-func (a *App) pushDownloadStepLocked(stage, message string, details map[string]any) {
-	step := map[string]any{"stage": stage, "message": message, "details": details, "time": time.Now().Format(time.RFC3339)}
-	steps := getSlice(a.downloadState, "steps")
-	steps = append(steps, step)
-	if len(steps) > 200 {
-		steps = steps[len(steps)-200:]
-	}
-	a.downloadState["steps"] = steps
-	progress := map[string]any{
-		"percent":         details["percent"],
-		"stage":           stage,
-		"message":         message,
-		"downloadedBytes": details["downloadedBytes"],
-		"totalBytes":      details["totalBytes"],
-		"threads":         details["threads"],
-	}
-	a.downloadState["progress"] = progress
-	a.downloadState["updatedAt"] = step["time"]
 }
 
 func ensureNodesLoaded(cfg, sub map[string]any) error {
@@ -2705,115 +1847,6 @@ func emptyIf(v, fallback string) string {
 		return fallback
 	}
 	return v
-}
-
-func extractZip(archivePath, extractDir string) error {
-	zr, err := zip.OpenReader(archivePath)
-	if err != nil {
-		return err
-	}
-	defer zr.Close()
-	for _, f := range zr.File {
-		dest := filepath.Join(extractDir, filepath.Clean(f.Name))
-		if f.FileInfo().IsDir() {
-			if err := os.MkdirAll(dest, 0o755); err != nil {
-				return err
-			}
-			continue
-		}
-		if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
-			return err
-		}
-		rc, err := f.Open()
-		if err != nil {
-			return err
-		}
-		b, err := io.ReadAll(rc)
-		rc.Close()
-		if err != nil {
-			return err
-		}
-		if err := os.WriteFile(dest, b, 0o644); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func extractTarGz(archivePath, extractDir string) error {
-	f, err := os.Open(archivePath)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	gz, err := gzip.NewReader(f)
-	if err != nil {
-		return err
-	}
-	defer gz.Close()
-	tr := tar.NewReader(gz)
-	for {
-		hdr, err := tr.Next()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return err
-		}
-		dest := filepath.Join(extractDir, filepath.Clean(hdr.Name))
-		if hdr.FileInfo().IsDir() {
-			if err := os.MkdirAll(dest, 0o755); err != nil {
-				return err
-			}
-			continue
-		}
-		if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
-			return err
-		}
-		b, err := io.ReadAll(tr)
-		if err != nil {
-			return err
-		}
-		if err := os.WriteFile(dest, b, 0o644); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func findBinaryFile(root, name string) (string, error) {
-	var found string
-	err := filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return nil
-		}
-		if !info.IsDir() && info.Name() == name {
-			found = path
-			return io.EOF
-		}
-		return nil
-	})
-	if err == io.EOF && found != "" {
-		return found, nil
-	}
-	if found != "" {
-		return found, nil
-	}
-	return "", fmt.Errorf("Executable not found in archive: %s", name)
-}
-
-func detectPlatform() map[string]any {
-	osName := map[string]string{"windows": "windows", "linux": "linux", "darwin": "darwin"}[runtime.GOOS]
-	arch := map[string]string{"amd64": "amd64", "arm64": "arm64"}[runtime.GOARCH]
-	if osName == "" || arch == "" {
-		osName = runtime.GOOS
-		arch = runtime.GOARCH
-	}
-	exe := "sing-box"
-	if osName == "windows" {
-		exe = "sing-box.exe"
-	}
-	return map[string]any{"detectedAt": time.Now().Format(time.RFC3339), "platform": runtime.GOOS, "arch": runtime.GOARCH, "os": osName, "archName": arch, "assetSuffix": osName + "-" + arch, "executableName": exe}
 }
 
 func defaultConfig() map[string]any {
@@ -2880,327 +1913,3 @@ func normalizeAppConfig(cfg map[string]any) (map[string]any, bool) {
 
 	return cfg, changed
 }
-
-func findPort(host string, start int) int {
-	for p := start; p <= 65535; p++ {
-		l, err := net.Listen("tcp", fmt.Sprintf("%s:%d", host, p))
-		if err == nil {
-			_ = l.Close()
-			return p
-		}
-	}
-	return start
-}
-
-func withCORS(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("x-content-type-options", "nosniff")
-		w.Header().Set("x-frame-options", "DENY")
-		w.Header().Set("referrer-policy", "no-referrer")
-		w.Header().Set("cross-origin-resource-policy", "same-origin")
-		w.Header().Set("cache-control", "no-store")
-		w.Header().Set("access-control-allow-origin", "*")
-		w.Header().Set("access-control-allow-methods", "GET, POST, HEAD, OPTIONS")
-		w.Header().Set("access-control-allow-headers", "content-type")
-		if r.Method == http.MethodOptions {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
-}
-
-func okBytes(w http.ResponseWriter, payload []byte) {
-	w.Header().Set("content-type", "application/json; charset=utf-8")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(payload)
-}
-
-func ok(w http.ResponseWriter, v any) {
-	w.Header().Set("content-type", "application/json; charset=utf-8")
-	w.WriteHeader(200)
-	_ = json.NewEncoder(w).Encode(v)
-}
-
-func failDecodeJSON(w http.ResponseWriter, err error) {
-	status := http.StatusBadRequest
-	var maxBytesErr *http.MaxBytesError
-	if errors.As(err, &maxBytesErr) {
-		status = http.StatusRequestEntityTooLarge
-	}
-	fail(w, status, err.Error())
-}
-
-func fail(w http.ResponseWriter, status int, msg string) {
-	w.Header().Set("content-type", "application/json; charset=utf-8")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"message": msg, "status": status}})
-}
-
-func methodNotAllowed(w http.ResponseWriter, allow string) {
-	w.Header().Set("Allow", allow)
-	fail(w, 405, "Method Not Allowed")
-}
-
-func writeJSON(path string, v any) error {
-	b, err := json.MarshalIndent(v, "", "  ")
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(path, b, 0o644)
-}
-
-func readJSON(path string, v any) error {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return err
-	}
-	return json.Unmarshal(b, v)
-}
-
-func decodeJSON(r io.Reader, v any) error {
-	b, err := io.ReadAll(r)
-	if err != nil {
-		return err
-	}
-	if len(bytes.TrimSpace(b)) == 0 {
-		b = []byte("{}")
-	}
-	return json.Unmarshal(b, v)
-}
-
-func mergeMap(base, incoming map[string]any) map[string]any {
-	out := map[string]any{}
-	for k, v := range base {
-		out[k] = v
-	}
-	for k, v := range incoming {
-		if bm, ok := out[k].(map[string]any); ok {
-			if im, ok2 := v.(map[string]any); ok2 {
-				out[k] = mergeMap(bm, im)
-				continue
-			}
-		}
-		out[k] = v
-	}
-	return out
-}
-
-func getMap(m map[string]any, key string) map[string]any {
-	if v, ok := m[key].(map[string]any); ok {
-		return v
-	}
-	return map[string]any{}
-}
-func getSlice(m map[string]any, key string) []any {
-	v, ok := m[key]
-	if !ok || v == nil {
-		return []any{}
-	}
-	if arr, ok := v.([]any); ok {
-		return arr
-	}
-	rv := reflect.ValueOf(v)
-	if rv.Kind() != reflect.Slice {
-		return []any{}
-	}
-	out := make([]any, 0, rv.Len())
-	for i := 0; i < rv.Len(); i += 1 {
-		out = append(out, rv.Index(i).Interface())
-	}
-	return out
-}
-func getString(m map[string]any, key, def string) string {
-	s := mustStr(m[key])
-	if s == "" {
-		return def
-	}
-	return s
-}
-func getInt(m map[string]any, key string, def int) int {
-	if m == nil {
-		return def
-	}
-	v := int(toFloat(m[key]))
-	if v == 0 {
-		return def
-	}
-	return v
-}
-func getBool(m map[string]any, key string, def bool) bool {
-	if m == nil {
-		return def
-	}
-	v, ok := m[key]
-	if !ok || v == nil {
-		return def
-	}
-	switch t := v.(type) {
-	case bool:
-		return t
-	case string:
-		s := strings.TrimSpace(strings.ToLower(t))
-		if s == "true" || s == "1" || s == "yes" || s == "on" {
-			return true
-		}
-		if s == "false" || s == "0" || s == "no" || s == "off" {
-			return false
-		}
-	case float64:
-		return t != 0
-	case int:
-		return t != 0
-	}
-	return def
-}
-func toFloat(v any) float64 {
-	switch t := v.(type) {
-	case float64:
-		return t
-	case float32:
-		return float64(t)
-	case int:
-		return float64(t)
-	case int64:
-		return float64(t)
-	case json.Number:
-		f, _ := t.Float64()
-		return f
-	case string:
-		f, _ := strconv.ParseFloat(strings.TrimSpace(t), 64)
-		return f
-	default:
-		return 0
-	}
-}
-func mustStr(v any) string {
-	switch t := v.(type) {
-	case string:
-		return t
-	case fmt.Stringer:
-		return t.String()
-	default:
-		if v == nil {
-			return ""
-		}
-		b, _ := json.Marshal(v)
-		s := string(b)
-		s = strings.Trim(s, `"`)
-		return s
-	}
-}
-func mustAtoiDefault(s string, d int) int {
-	n, err := strconv.Atoi(strings.TrimSpace(s))
-	if err != nil || n == 0 {
-		return d
-	}
-	return n
-}
-func getStringSlice(m map[string]any, key string) []string {
-	out := []string{}
-	for _, v := range getSlice(m, key) {
-		out = append(out, mustStr(v))
-	}
-	return out
-}
-func toStringSet(in []any) map[string]bool {
-	out := map[string]bool{}
-	for _, v := range in {
-		out[mustStr(v)] = true
-	}
-	return out
-}
-
-func splitKeywords(s string) []string {
-	out := []string{}
-	seen := map[string]bool{}
-	for _, part := range strings.Split(s, ",") {
-		k := strings.TrimSpace(part)
-		if k != "" && !seen[k] {
-			seen[k] = true
-			out = append(out, k)
-		}
-	}
-	return out
-}
-
-func keywordMatchesAny(name string, keywords []string) bool {
-	for _, k := range keywords {
-		if strings.Contains(name, k) {
-			return true
-		}
-	}
-	return false
-}
-
-func currentGroupMembers(g map[string]any) []string {
-	out := []string{}
-	for _, m := range getSlice(g, "members") {
-		if s := strings.TrimSpace(mustStr(m)); s != "" {
-			out = append(out, s)
-		}
-	}
-	return out
-}
-
-// sameTagSetToStrings reports whether two tag lists contain the same set of
-// elements, ignoring order and duplicates.
-func sameTagSetToStrings(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	set := make(map[string]int, len(a))
-	for _, s := range a {
-		set[s]++
-	}
-	for _, s := range b {
-		set[s]--
-		if set[s] < 0 {
-			return false
-		}
-	}
-	return true
-}
-func padBase64(s string) string {
-	s = strings.ReplaceAll(strings.ReplaceAll(strings.TrimSpace(s), "-", "+"), "_", "/")
-	for len(s)%4 != 0 {
-		s += "="
-	}
-	return s
-}
-func tryDecodeBase64Subscription(s string) string {
-	if strings.Contains(s, "://") {
-		return s
-	}
-	b, err := base64.StdEncoding.DecodeString(padBase64(s))
-	if err != nil {
-		return s
-	}
-	t := strings.TrimSpace(string(b))
-	if strings.Contains(t, "://") {
-		return t
-	}
-	return s
-}
-func dedupeNodes(in []map[string]any) []map[string]any {
-	seen := map[string]bool{}
-	out := []map[string]any{}
-	for _, n := range in {
-		k := fmt.Sprintf("%s::%s::%s::%v", mustStr(n["type"]), mustStr(n["tag"]), mustStr(n["server"]), n["server_port"])
-		if seen[k] {
-			continue
-		}
-		seen[k] = true
-		out = append(out, n)
-	}
-	sort.SliceStable(out, func(i, j int) bool { return mustStr(out[i]["tag"]) < mustStr(out[j]["tag"]) })
-	return out
-}
-
-func must(err error) {
-	if err != nil {
-		panic(err)
-	}
-}
-
-var _ = exec.Command

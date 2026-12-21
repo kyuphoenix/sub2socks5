@@ -54,6 +54,7 @@ func newConcurrencyTestApp(t *testing.T) *App {
 			"logs":    []string{"ready"},
 		},
 		dataDir:           t.TempDir(),
+		runtimeDir:        t.TempDir(),
 		autoUpdateLastRun: map[string]time.Time{},
 	}
 }
